@@ -1,6 +1,22 @@
 # CPU Switch Control
 
-Controlador de CPU para Linux escrito em **C17**, com interface GTK4 e daemon nativo em C.
+Controlador de CPU para Linux escrito em **C17**, com interface **GTK4** e daemon nativo. O projeto centraliza monitoramento, troca dinâmica de frequência e integração opcional com undervolt Intel em uma aplicação pequena, auditável e sem runtime interpretado.
+
+> Foco atual: Linux com `cpufreq`, systemd e CPUs Intel compatíveis com o backend de undervolt utilizado.
+
+## Início rápido
+
+Em Arch Linux/CachyOS:
+
+```sh
+sudo pacman -S --needed base-devel gtk4 polkit
+make
+make test
+sudo make install
+sudo make enable
+```
+
+A interface gráfica roda como usuário comum; operações privilegiadas são elevadas pontualmente por `pkexec`.
 
 ## Recursos
 
@@ -90,3 +106,15 @@ O daemon trabalha em três regiões:
 - uso entre os dois limites: mantém o estado anterior.
 
 Isso evita ficar alternando rapidamente de frequência quando o uso oscila perto de um limite.
+
+
+## Segurança e limites
+
+- O painel de undervolt não expõe offsets positivos.
+- A disponibilidade de undervolt depende do hardware, firmware e do backend `intel-undervolt`.
+- Alterações de frequência e tensão podem afetar estabilidade; valide configurações gradualmente.
+- A configuração em `/etc/cpu-clock-switch.json` é preservada durante reinstalações quando já existe.
+
+## Licença
+
+GNU General Public License v3.0. Consulte [LICENSE](LICENSE).
