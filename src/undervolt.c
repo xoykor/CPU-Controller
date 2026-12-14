@@ -268,6 +268,7 @@ int undervolt_write_config_copy_masked(
 
     int result = 0;
     int written[UNDERVOLT_DOMAIN_COUNT] = {0};
+    int ends_with_newline = 1;
 
     if (input != NULL) {
         char *line = NULL;
@@ -275,19 +276,27 @@ int undervolt_write_config_copy_masked(
         ssize_t length = 0;
 
         while ((length = getline(&line, &capacity, input)) >= 0) {
-            (void)length;
             int index = -1;
             int parsed = parse_domain_index(line, &index);
 
             if (parsed == 1 && domain_selected(index, present)) {
+                if (written[index]) {
+                    continue;
+                }
                 if (write_domain_line(output, index, offsets[index]) != 0) {
                     result = -1;
                     break;
                 }
                 written[index] = 1;
-            } else if (fputs(line, output) == EOF) {
-                result = -1;
-                break;
+                ends_with_newline = 1;
+            } else {
+                if (fputs(line, output) == EOF) {
+                    result = -1;
+                    break;
+                }
+                if (length > 0) {
+                    ends_with_newline = (line[length - 1] == '\n');
+                }
             }
         }
         free(line);
@@ -303,11 +312,18 @@ int undervolt_write_config_copy_masked(
 
     if (result == 0) {
         for (int index = 0; index < UNDERVOLT_DOMAIN_COUNT; ++index) {
-            if (domain_selected(index, present) &&
-                !written[index] &&
-                write_domain_line(output, index, offsets[index]) != 0) {
-                result = -1;
-                break;
+            if (domain_selected(index, present) && !written[index]) {
+                if (!ends_with_newline) {
+                    if (fputc('\n', output) == EOF) {
+                        result = -1;
+                        break;
+                    }
+                    ends_with_newline = 1;
+                }
+                if (write_domain_line(output, index, offsets[index]) != 0) {
+                    result = -1;
+                    break;
+                }
             }
         }
     }

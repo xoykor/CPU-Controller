@@ -11,6 +11,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,12 +119,41 @@ static int parse_double_field(const char *json, const char *key, double *value) 
     char *end = NULL;
     errno = 0;
     double parsed = numeric_ascii_strtod(position, &end);
-    if (position == end || errno != 0) {
+    if (position == end || errno != 0 || !isfinite(parsed)) {
         return -1;
     }
 
     *value = parsed;
     return 1;
+}
+
+/* Lê um booleano do JSON (true/false ou 1/0), usado para flags opcionais. */
+static int parse_bool_field(const char *json, const char *key, int *value) {
+    const char *position = find_json_value(json, key);
+    if (position == NULL) {
+        return 0;
+    }
+
+    while (isspace((unsigned char)*position)) {
+        ++position;
+    }
+
+    if (strncmp(position, "true", 4) == 0 &&
+        !isalnum((unsigned char)position[4])) {
+        *value = 1;
+        return 1;
+    }
+    if (strncmp(position, "false", 5) == 0 &&
+        !isalnum((unsigned char)position[5])) {
+        *value = 0;
+        return 1;
+    }
+    if ((position[0] == '1' || position[0] == '0') &&
+        !isalnum((unsigned char)position[1])) {
+        *value = position[0] == '1' ? 1 : 0;
+        return 1;
+    }
+    return -1;
 }
 
 /* Lê um inteiro sem sinal do JSON, usado para frequências e intervalos em milissegundos. */
@@ -166,6 +196,9 @@ void cpu_config_defaults(CpuConfig *config) {
     config->low_frequency_khz = 1200000;
     config->high_frequency_khz = 3500000;
     config->interval_ms = 500;
+    config->power_limit_enabled = 0;
+    config->power_limit_pl1_w = 0;
+    config->power_limit_pl2_w = 0;
 }
 
 /* Carrega apenas as chaves conhecidas; campos ausentes continuam com seus valores padrão. */
@@ -195,11 +228,14 @@ int cpu_config_load(const char *path,
     invalid |= parse_u64_field(json, "low_frequency_khz", &config->low_frequency_khz) < 0;
     invalid |= parse_u64_field(json, "high_frequency_khz", &config->high_frequency_khz) < 0;
     invalid |= parse_u64_field(json, "interval_ms", &config->interval_ms) < 0;
+    invalid |= parse_bool_field(json, "power_limit_enabled", &config->power_limit_enabled) < 0;
+    invalid |= parse_u64_field(json, "power_limit_pl1_w", &config->power_limit_pl1_w) < 0;
+    invalid |= parse_u64_field(json, "power_limit_pl2_w", &config->power_limit_pl2_w) < 0;
 
     free(json);
 
     if (invalid) {
-        set_error(error, error_size, "Configuração JSON contém um valor numérico inválido.");
+        set_error(error, error_size, "Configuração JSON contém um valor inválido.");
         return -1;
     }
     return 0;
@@ -247,13 +283,19 @@ int cpu_config_write(const char *path,
                           "  \"high_threshold_pct\": %s,\n"
                           "  \"low_frequency_khz\": %llu,\n"
                           "  \"high_frequency_khz\": %llu,\n"
-                          "  \"interval_ms\": %llu\n"
+                          "  \"interval_ms\": %llu,\n"
+                          "  \"power_limit_enabled\": %s,\n"
+                          "  \"power_limit_pl1_w\": %llu,\n"
+                          "  \"power_limit_pl2_w\": %llu\n"
                           "}\n",
                           low_threshold,
                           high_threshold,
                           (unsigned long long)config->low_frequency_khz,
                           (unsigned long long)config->high_frequency_khz,
-                          (unsigned long long)config->interval_ms);
+                          (unsigned long long)config->interval_ms,
+                          config->power_limit_enabled ? "true" : "false",
+                          (unsigned long long)config->power_limit_pl1_w,
+                          (unsigned long long)config->power_limit_pl2_w);
 
     if (written < 0 || fclose(file) != 0) {
         set_error(error, error_size, "Falha ao finalizar o arquivo de configuração.");
@@ -274,11 +316,15 @@ int cpu_config_validate(const CpuConfig *config,
         return -1;
     }
 
-    if (config->low_threshold_pct < 0.0 || config->low_threshold_pct >= 100.0) {
+    if (!isfinite(config->low_threshold_pct) ||
+        config->low_threshold_pct < 0.0 ||
+        config->low_threshold_pct >= 100.0) {
         set_error(error, error_size, "O limite inferior deve estar entre 0 e 99%.");
         return -1;
     }
-    if (config->high_threshold_pct <= 0.0 || config->high_threshold_pct > 100.0) {
+    if (!isfinite(config->high_threshold_pct) ||
+        config->high_threshold_pct <= 0.0 ||
+        config->high_threshold_pct > 100.0) {
         set_error(error, error_size, "O limite superior deve estar entre 1 e 100%.");
         return -1;
     }
@@ -302,6 +348,37 @@ int cpu_config_validate(const CpuConfig *config,
          config->high_frequency_khz > max_khz)) {
         set_error(error, error_size, "As frequências escolhidas estão fora da faixa detectada.");
         return -1;
+    }
+
+    if (config->power_limit_enabled) {
+        if (config->power_limit_pl1_w < CPU_POWER_LIMIT_MIN_W ||
+            config->power_limit_pl1_w > CPU_POWER_LIMIT_MAX_W) {
+            if (error != NULL && error_size > 0) {
+                snprintf(error,
+                         error_size,
+                         "A potência contínua (PL1) deve ficar entre %u e %u W.",
+                         CPU_POWER_LIMIT_MIN_W,
+                         CPU_POWER_LIMIT_MAX_W);
+            }
+            return -1;
+        }
+        if (config->power_limit_pl2_w < CPU_POWER_LIMIT_MIN_W ||
+            config->power_limit_pl2_w > CPU_POWER_LIMIT_MAX_W) {
+            if (error != NULL && error_size > 0) {
+                snprintf(error,
+                         error_size,
+                         "A potência de pico (PL2) deve ficar entre %u e %u W.",
+                         CPU_POWER_LIMIT_MIN_W,
+                         CPU_POWER_LIMIT_MAX_W);
+            }
+            return -1;
+        }
+        if (config->power_limit_pl2_w < config->power_limit_pl1_w) {
+            set_error(error,
+                      error_size,
+                      "A potência de pico (PL2) precisa ser maior ou igual à contínua (PL1).");
+            return -1;
+        }
     }
 
     return 0;

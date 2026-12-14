@@ -52,4 +52,30 @@ int cpu_linux_set_all_policy_frequency(uint64_t target_khz,
 /* Return 1 when /proc/cpuinfo reports GenuineIntel, 0 otherwise. */
 int cpu_linux_is_intel(void);
 
+/* Snapshot of Linux RAPL package power limits (in microwatts). */
+typedef struct {
+    int available;
+    uint64_t pl1_uw;
+    uint64_t pl2_uw;
+    uint64_t pl1_max_uw;
+    uint64_t pl2_max_uw;
+    int has_pl2;
+    int enabled;
+    size_t domain_count;
+} CpuPowerLimits;
+
+/* Read current RAPL package power limits from /sys/class/powercap. */
+int cpu_linux_read_power_limits(CpuPowerLimits *limits,
+                                char *error,
+                                size_t error_size);
+
+/* Apply PL1 and PL2 package power limits (in watts) across all package domains. */
+int cpu_linux_set_power_limits(uint64_t pl1_watts,
+                               uint64_t pl2_watts,
+                               char *error,
+                               size_t error_size);
+
+/* Restore hardware default PL1/PL2 package power limits. */
+int cpu_linux_restore_default_power_limits(char *error, size_t error_size);
+
 #endif

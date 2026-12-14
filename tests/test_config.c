@@ -11,6 +11,7 @@
 
 #include <assert.h>
 #include <locale.h>
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,9 @@ int main(void) {
     assert(config.low_frequency_khz == 1200000);
     assert(config.high_frequency_khz == 3500000);
     assert(config.interval_ms == 500);
+    assert(config.power_limit_enabled == 0);
+    assert(config.power_limit_pl1_w == 0);
+    assert(config.power_limit_pl2_w == 0);
 
     /* 2) Uma configuração padrão deve passar pela mesma validação da GUI. */
     char error[256] = {0};
@@ -84,6 +88,43 @@ int main(void) {
     assert(loaded.high_threshold_pct == 10.5);
     assert(loaded.low_frequency_khz == 900000);
     assert(loaded.high_frequency_khz == 3900000);
+    assert(loaded.power_limit_enabled == 0);
+
+    /* 4) Limite de potência (PL1/PL2) com round-trip JSON e validações. */
+    cpu_config_defaults(&config);
+    config.power_limit_enabled = 1;
+    config.power_limit_pl1_w = 90;
+    config.power_limit_pl2_w = 90;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) == 0);
+    assert(cpu_config_write(path, &config, error, sizeof(error)) == 0);
+    assert(cpu_config_load(path, &loaded, error, sizeof(error)) == 0);
+    assert(loaded.power_limit_enabled == 1);
+    assert(loaded.power_limit_pl1_w == 90);
+    assert(loaded.power_limit_pl2_w == 90);
+
+    config.power_limit_pl2_w = 110;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) == 0);
+    config.power_limit_pl1_w = 10;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+    config.power_limit_pl1_w = 90;
+    config.power_limit_pl2_w = 80;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+
+    config.power_limit_enabled = 0;
+    config.low_threshold_pct = NAN;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+
+    /* 5) Compatibilidade retroativa: JSON antigo sem chaves de potência carrega sem erro. */
+    FILE *legacy = fopen(path, "wb");
+    assert(legacy != NULL);
+    fputs("{\n  \"low_threshold_pct\": 15.0,\n  \"high_threshold_pct\": 20.0,\n"
+          "  \"low_frequency_khz\": 1200000,\n  \"high_frequency_khz\": 3500000,\n"
+          "  \"interval_ms\": 500\n}\n",
+          legacy);
+    fclose(legacy);
+    assert(cpu_config_load(path, &loaded, error, sizeof(error)) == 0);
+    assert(loaded.low_threshold_pct == 15.0);
+    assert(loaded.power_limit_enabled == 0);
 
     unlink(path);
     puts("config tests: ok");

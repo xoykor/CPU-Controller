@@ -14,7 +14,9 @@
  *   6. ciclo de vida da aplicação.
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "command.h"
 #include "config.h"
@@ -45,14 +47,17 @@ typedef struct {
 
     /* Banner de status da nova interface. */
     GtkWidget *status_box;
+    GtkWidget *status_badge;
     GtkWidget *status_title_label;
     GtkWidget *status_label;
 
     /* Frequency page */
     GtkWidget *service_card;
+    GtkWidget *service_badge;
     GtkWidget *service_label;
     GtkWidget *usage_label;
     GtkWidget *frequency_label;
+    GtkWidget *power_metric_label;
     GtkWidget *range_label;
     GtkWidget *policy_label;
     GtkWidget *low_threshold_spin;
@@ -61,6 +66,15 @@ typedef struct {
     GtkWidget *high_frequency_spin;
     GtkWidget *interval_spin;
     GtkWidget *frequency_controls;
+
+    /* Power limit page */
+    GtkWidget *power_backend_label;
+    GtkWidget *power_controls;
+    GtkWidget *power_enable_check;
+    GtkWidget *power_sync_pl2_check;
+    GtkWidget *power_pl1_spin;
+    GtkWidget *power_pl2_spin;
+    CpuPowerLimits power_limits;
 
     /* Undervolt page */
     GtkWidget *undervolt_backend_label;
@@ -82,6 +96,8 @@ typedef struct {
     gboolean have_previous_times;
 
     char *undervolt_program;
+    GtkCssProvider *css_provider;
+    gulong dark_theme_signal_id;
     guint metrics_timer;
     guint service_timer;
 } AppState;
@@ -89,13 +105,6 @@ typedef struct {
 /* ------------------------------------------------------------------------- */
 /* Small UI helpers                                                           */
 /* ------------------------------------------------------------------------- */
-
-/* Cria labels alinhados à esquerda para manter o layout consistente em todas as páginas. */
-static GtkWidget *new_left_label(const char *text) {
-    GtkWidget *label = gtk_label_new(text);
-    gtk_label_set_xalign(GTK_LABEL(label), 0.0F);
-    return label;
-}
 
 /* Cria um GtkSpinButton já configurado com faixa, passo, casas decimais e expansão horizontal. */
 static GtkWidget *new_spin(double minimum,
@@ -108,22 +117,6 @@ static GtkWidget *new_spin(double minimum,
     return spin;
 }
 
-/* Adiciona ao grid uma linha padrão formada por rótulo, controle e unidade opcional. */
-static void grid_add_row(GtkWidget *grid,
-                         int row,
-                         const char *label_text,
-                         GtkWidget *control,
-                         const char *unit) {
-    GtkWidget *label = new_left_label(label_text);
-    gtk_grid_attach(GTK_GRID(grid), label, 0, row, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid), control, 1, row, 1, 1);
-
-    if (unit != NULL) {
-        GtkWidget *unit_label = new_left_label(unit);
-        gtk_grid_attach(GTK_GRID(grid), unit_label, 2, row, 1, 1);
-    }
-}
-
 /* Atualiza a mensagem global de status e troca a classe CSS conforme sucesso ou erro. */
 static void set_status(AppState *state, const char *message, gboolean is_error) {
     gboolean visible = message != NULL && *message != '\0';
@@ -131,6 +124,11 @@ static void set_status(AppState *state, const char *message, gboolean is_error) 
     if (!visible) {
         return;
     }
+
+    gtk_label_set_text(GTK_LABEL(state->status_badge), is_error ? "!" : "✓");
+    gtk_widget_remove_css_class(state->status_badge, "badge-red");
+    gtk_widget_remove_css_class(state->status_badge, "badge-green");
+    gtk_widget_add_css_class(state->status_badge, is_error ? "badge-red" : "badge-green");
 
     gtk_label_set_text(GTK_LABEL(state->status_title_label),
                        is_error ? "Falha ao aplicar a ação" : "Operação concluída");
@@ -365,12 +363,18 @@ static gboolean ensure_frequency_service(AppState *state, char **detail) {
      * mas a resposta instantânea deixa claro que o reparo funcionou.
      */
     char *service_state = command_systemctl_state("is-active", SERVICE_NAME);
+    gboolean is_active = g_strcmp0(service_state, "active") == 0;
     gtk_label_set_text(GTK_LABEL(state->service_label),
-                       g_strcmp0(service_state, "active") == 0 ? "Ativo" : service_state);
+                       is_active ? "Ativo" : service_state);
+    gtk_widget_remove_css_class(state->service_badge, "badge-green");
+    gtk_widget_remove_css_class(state->service_badge, "badge-red");
+    gtk_widget_add_css_class(state->service_badge, is_active ? "badge-green" : "badge-red");
     g_free(service_state);
 
     return TRUE;
 }
+
+static void power_widgets_to_config(AppState *state);
 
 /* Valida, grava em arquivo temporário e instala a configuração em /etc usando privilégio apenas no passo final. */
 static gboolean save_frequency_config(AppState *state, gboolean restart_service) {
@@ -380,6 +384,7 @@ static gboolean save_frequency_config(AppState *state, gboolean restart_service)
     }
 
     frequency_widgets_to_config(state);
+    power_widgets_to_config(state);
 
     char error[256] = {0};
     if (cpu_config_validate(&state->config,
@@ -412,6 +417,45 @@ static gboolean save_frequency_config(AppState *state, gboolean restart_service)
         return FALSE;
     }
 
+    char *detail = NULL;
+    if (restart_service) {
+        if (!ensure_frequency_service(state, &detail)) {
+            set_status(state,
+                       detail != NULL ? detail
+                                      : "Não foi possível instalar o serviço de frequência.",
+                       TRUE);
+            g_free(detail);
+            g_unlink(temporary_path);
+            g_free(temporary_path);
+            return FALSE;
+        }
+        g_free(detail);
+        detail = NULL;
+
+        char *apply_argv[] = {
+            (char *)"sh",
+            (char *)"-c",
+            (char *)"install -m 0644 \"$1\" \"$2\" && systemctl restart \"$3\"",
+            (char *)"_",
+            temporary_path,
+            (char *)CONFIG_PATH,
+            (char *)SERVICE_NAME,
+            NULL,
+        };
+        gboolean ok = command_run_pkexec(apply_argv, &detail);
+        g_unlink(temporary_path);
+        g_free(temporary_path);
+
+        if (!ok) {
+            set_status(state, detail, TRUE);
+            g_free(detail);
+            return FALSE;
+        }
+        g_free(detail);
+        set_status(state, "Configuração salva e serviço reiniciado.", FALSE);
+        return TRUE;
+    }
+
     char *install_argv[] = {
         (char *)"install",
         (char *)"-m",
@@ -420,7 +464,6 @@ static gboolean save_frequency_config(AppState *state, gboolean restart_service)
         (char *)CONFIG_PATH,
         NULL,
     };
-    char *detail = NULL;
     gboolean installed = command_run_pkexec(install_argv, &detail);
     g_unlink(temporary_path);
     g_free(temporary_path);
@@ -431,41 +474,7 @@ static gboolean save_frequency_config(AppState *state, gboolean restart_service)
         return FALSE;
     }
     g_free(detail);
-
-    if (restart_service) {
-        /*
-         * AppImages antigos podiam abrir sem conseguir instalar a unit porque
-         * pkexec não tinha acesso ao mount FUSE. Repara a integração aqui antes
-         * de tentar reiniciar, para o botão funcionar também nesse cenário.
-         */
-        if (!ensure_frequency_service(state, &detail)) {
-            set_status(state,
-                       detail != NULL ? detail
-                                      : "Não foi possível instalar o serviço de frequência.",
-                       TRUE);
-            g_free(detail);
-            return FALSE;
-        }
-        g_free(detail);
-        detail = NULL;
-
-        char *restart_argv[] = {
-            (char *)"systemctl",
-            (char *)"restart",
-            (char *)SERVICE_NAME,
-            NULL,
-        };
-        if (!command_run_pkexec(restart_argv, &detail)) {
-            set_status(state, detail, TRUE);
-            g_free(detail);
-            return FALSE;
-        }
-        g_free(detail);
-        set_status(state, "Configuração salva e serviço reiniciado.", FALSE);
-    } else {
-        set_status(state, "Configuração salva. Reinicie o serviço para aplicá-la.", FALSE);
-    }
-
+    set_status(state, "Configuração salva. Reinicie o serviço para aplicá-la.", FALSE);
     return TRUE;
 }
 
@@ -531,6 +540,20 @@ static gboolean refresh_metrics(gpointer user_data) {
         gtk_label_set_text(GTK_LABEL(state->frequency_label), "Indisponível");
     }
 
+    CpuPowerLimits limits;
+    if (cpu_linux_read_power_limits(&limits, error, sizeof(error)) == 0 && limits.available) {
+        uint64_t pl1_w = limits.pl1_uw / 1000000ULL;
+        char *power_text = limits.has_pl2
+                               ? g_strdup_printf("%llu / %llu W",
+                                                 (unsigned long long)pl1_w,
+                                                 (unsigned long long)(limits.pl2_uw / 1000000ULL))
+                               : g_strdup_printf("%llu W", (unsigned long long)pl1_w);
+        gtk_label_set_text(GTK_LABEL(state->power_metric_label), power_text);
+        g_free(power_text);
+    } else {
+        gtk_label_set_text(GTK_LABEL(state->power_metric_label), "Indisponível");
+    }
+
     return G_SOURCE_CONTINUE;
 }
 
@@ -540,10 +563,13 @@ static gboolean refresh_service_status(gpointer user_data) {
 
     gtk_widget_remove_css_class(state->service_card, "metric-good");
     gtk_widget_remove_css_class(state->service_card, "metric-critical");
+    gtk_widget_remove_css_class(state->service_badge, "badge-green");
+    gtk_widget_remove_css_class(state->service_badge, "badge-red");
 
     if (!frequency_service_is_installed()) {
         gtk_label_set_text(GTK_LABEL(state->service_label), "Não instalado");
         gtk_widget_add_css_class(state->service_card, "metric-critical");
+        gtk_widget_add_css_class(state->service_badge, "badge-red");
         return G_SOURCE_CONTINUE;
     }
 
@@ -551,16 +577,261 @@ static gboolean refresh_service_status(gpointer user_data) {
     if (g_strcmp0(service_state, "active") == 0) {
         gtk_label_set_text(GTK_LABEL(state->service_label), "Ativo");
         gtk_widget_add_css_class(state->service_card, "metric-good");
+        gtk_widget_add_css_class(state->service_badge, "badge-green");
     } else if (g_strcmp0(service_state, "inactive") == 0) {
         gtk_label_set_text(GTK_LABEL(state->service_label), "Inativo");
         gtk_widget_add_css_class(state->service_card, "metric-critical");
+        gtk_widget_add_css_class(state->service_badge, "badge-red");
     } else {
         gtk_label_set_text(GTK_LABEL(state->service_label), service_state);
         gtk_widget_add_css_class(state->service_card, "metric-critical");
+        gtk_widget_add_css_class(state->service_badge, "badge-red");
     }
 
     g_free(service_state);
     return G_SOURCE_CONTINUE;
+}
+
+/* ------------------------------------------------------------------------- */
+/* RAPL power limit                                                           */
+/* ------------------------------------------------------------------------- */
+
+static void update_power_controls_sensitivity(AppState *state) {
+    gboolean available = state->power_limits.available != 0;
+    gtk_widget_set_sensitive(state->power_controls, available);
+    if (!available) {
+        return;
+    }
+
+    gboolean enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->power_enable_check));
+    gboolean sync_pl2 =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->power_sync_pl2_check));
+
+    gtk_widget_set_sensitive(state->power_sync_pl2_check, enabled);
+    gtk_widget_set_sensitive(state->power_pl1_spin, enabled);
+    gtk_widget_set_sensitive(state->power_pl2_spin,
+                             enabled && !sync_pl2 && state->power_limits.has_pl2);
+}
+
+static void power_config_to_widgets(AppState *state) {
+    gboolean enabled = state->config.power_limit_enabled != 0;
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(state->power_enable_check), enabled);
+
+    uint64_t pl1 = state->config.power_limit_pl1_w;
+    uint64_t pl2 = state->config.power_limit_pl2_w;
+    if (!enabled && state->power_limits.available) {
+        if (pl1 < CPU_POWER_LIMIT_MIN_W) {
+            pl1 = state->power_limits.pl1_uw / 1000000ULL;
+        }
+        if (pl2 < CPU_POWER_LIMIT_MIN_W) {
+            pl2 = state->power_limits.has_pl2 ? (state->power_limits.pl2_uw / 1000000ULL) : pl1;
+        }
+    }
+    if (pl1 < CPU_POWER_LIMIT_MIN_W) {
+        pl1 = 90;
+    }
+    if (pl2 < pl1) {
+        pl2 = pl1;
+    }
+
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->power_pl1_spin), (double)pl1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->power_pl2_spin), (double)pl2);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(state->power_sync_pl2_check),
+                                !enabled || pl1 == pl2);
+    update_power_controls_sensitivity(state);
+}
+
+static void power_widgets_to_config(AppState *state) {
+    state->config.power_limit_enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->power_enable_check)) ? 1 : 0;
+    uint64_t pl1 =
+        (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->power_pl1_spin)) + 0.5);
+    uint64_t pl2 =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->power_sync_pl2_check))
+            ? pl1
+            : (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->power_pl2_spin)) + 0.5);
+    state->config.power_limit_pl1_w = pl1;
+    state->config.power_limit_pl2_w = pl2;
+}
+
+static void refresh_power_backend(AppState *state, gboolean report_status) {
+    char error[256] = {0};
+    if (cpu_linux_read_power_limits(&state->power_limits, error, sizeof(error)) == 0 &&
+        state->power_limits.available) {
+        uint64_t pl1_w = state->power_limits.pl1_uw / 1000000ULL;
+        uint64_t pl2_w = state->power_limits.pl2_uw / 1000000ULL;
+        uint64_t max_w = state->power_limits.pl1_max_uw / 1000000ULL;
+
+        char *label_text = state->power_limits.has_pl2
+                               ? g_strdup_printf(
+                                     "Linux RAPL (%zu pacote): PL1 atual %llu W | PL2 atual %llu W | TDP máx. %llu W",
+                                     state->power_limits.domain_count,
+                                     (unsigned long long)pl1_w,
+                                     (unsigned long long)pl2_w,
+                                     (unsigned long long)max_w)
+                               : g_strdup_printf(
+                                     "Linux RAPL (%zu pacote): PL1 atual %llu W | TDP máx. %llu W",
+                                     state->power_limits.domain_count,
+                                     (unsigned long long)pl1_w,
+                                     (unsigned long long)max_w);
+        gtk_label_set_text(GTK_LABEL(state->power_backend_label), label_text);
+        g_free(label_text);
+
+        if (report_status) {
+            set_status(state, "Leitura atual de potência (RAPL) atualizada.", FALSE);
+        }
+    } else {
+        gtk_label_set_text(GTK_LABEL(state->power_backend_label),
+                           error[0] != '\0' ? error : "Interface RAPL indisponível.");
+        if (report_status) {
+            set_status(state,
+                       error[0] != '\0' ? error : "Interface RAPL indisponível.",
+                       TRUE);
+        }
+    }
+
+    power_config_to_widgets(state);
+}
+
+static void on_power_enable_toggled(GtkCheckButton *button, gpointer user_data) {
+    (void)button;
+    update_power_controls_sensitivity(user_data);
+}
+
+static void on_power_sync_toggled(GtkCheckButton *button, gpointer user_data) {
+    (void)button;
+    AppState *state = user_data;
+    if (gtk_check_button_get_active(GTK_CHECK_BUTTON(state->power_sync_pl2_check))) {
+        double pl1 = gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->power_pl1_spin));
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->power_pl2_spin), pl1);
+    }
+    update_power_controls_sensitivity(state);
+}
+
+static void on_power_pl1_changed(GtkSpinButton *spin, gpointer user_data) {
+    (void)spin;
+    AppState *state = user_data;
+    if (gtk_check_button_get_active(GTK_CHECK_BUTTON(state->power_sync_pl2_check))) {
+        double pl1 = gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->power_pl1_spin));
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->power_pl2_spin), pl1);
+    }
+}
+
+static void on_power_read(GtkButton *button, gpointer user_data) {
+    (void)button;
+    refresh_power_backend(user_data, TRUE);
+}
+
+static gboolean save_power_config(AppState *state, gboolean restore_cpu_default) {
+    if (!state->power_limits.available) {
+        set_status(state, "Controle de potência RAPL indisponível neste hardware.", TRUE);
+        return FALSE;
+    }
+
+    frequency_widgets_to_config(state);
+    if (restore_cpu_default) {
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(state->power_enable_check), FALSE);
+    }
+    power_widgets_to_config(state);
+
+    char error[256] = {0};
+    if (cpu_config_validate(&state->config,
+                            state->min_khz,
+                            state->max_khz,
+                            state->have_frequency_range ? 1 : 0,
+                            error,
+                            sizeof(error)) != 0) {
+        set_status(state, error, TRUE);
+        return FALSE;
+    }
+
+    char *temporary_path = NULL;
+    GError *temporary_error = NULL;
+    int fd = g_file_open_tmp("cpu-clock-switch-XXXXXX", &temporary_path, &temporary_error);
+    if (fd < 0) {
+        set_status(state,
+                   temporary_error != NULL ? temporary_error->message
+                                           : "Não foi possível criar arquivo temporário.",
+                   TRUE);
+        g_clear_error(&temporary_error);
+        return FALSE;
+    }
+    close(fd);
+
+    if (cpu_config_write(temporary_path, &state->config, error, sizeof(error)) != 0) {
+        set_status(state, error, TRUE);
+        g_unlink(temporary_path);
+        g_free(temporary_path);
+        return FALSE;
+    }
+
+    char *detail = NULL;
+    if (!ensure_frequency_service(state, &detail)) {
+        set_status(state,
+                   detail != NULL ? detail
+                                  : "Não foi possível instalar o serviço de frequência.",
+                   TRUE);
+        g_free(detail);
+        g_unlink(temporary_path);
+        g_free(temporary_path);
+        return FALSE;
+    }
+    g_free(detail);
+    detail = NULL;
+
+    const char *script =
+        restore_cpu_default
+            ? "install -m 0644 \"$1\" \"$2\" && systemctl restart \"$3\" && /usr/local/bin/cpu-clock-switch-daemon --restore-power"
+            : "install -m 0644 \"$1\" \"$2\" && systemctl restart \"$3\"";
+
+    char *argv[] = {
+        (char *)"sh",
+        (char *)"-c",
+        (char *)script,
+        (char *)"_",
+        temporary_path,
+        (char *)CONFIG_PATH,
+        (char *)SERVICE_NAME,
+        NULL,
+    };
+    gboolean ok = command_run_pkexec(argv, &detail);
+    g_unlink(temporary_path);
+    g_free(temporary_path);
+
+    if (!ok) {
+        set_status(state, detail, TRUE);
+        g_free(detail);
+        return FALSE;
+    }
+    g_free(detail);
+
+    refresh_power_backend(state, FALSE);
+    refresh_metrics(state);
+
+    if (restore_cpu_default) {
+        set_status(state, "Limite de potência desativado e padrão da CPU restaurado.", FALSE);
+    } else if (state->config.power_limit_enabled) {
+        char *msg = g_strdup_printf(
+            "Limite de potência aplicado (PL1=%llu W, PL2=%llu W) e salvo para o boot.",
+            (unsigned long long)state->config.power_limit_pl1_w,
+            (unsigned long long)state->config.power_limit_pl2_w);
+        set_status(state, msg, FALSE);
+        g_free(msg);
+    } else {
+        set_status(state, "Limite de potência automático desativado.", FALSE);
+    }
+    return TRUE;
+}
+
+static void on_power_save_apply(GtkButton *button, gpointer user_data) {
+    (void)button;
+    save_power_config(user_data, FALSE);
+}
+
+static void on_power_restore_defaults(GtkButton *button, gpointer user_data) {
+    (void)button;
+    save_power_config(user_data, TRUE);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -734,65 +1005,33 @@ static gboolean write_and_apply_undervolt(AppState *state) {
         return FALSE;
     }
 
-    char *install_argv[] = {
-        (char *)"install",
-        (char *)"-m",
-        (char *)"0644",
+    gboolean at_boot =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->undervolt_boot_check));
+    const char *script =
+        at_boot
+            ? "install -m 0644 \"$1\" \"$2\" && \"$3\" apply && systemctl enable --now \"$4\""
+            : "install -m 0644 \"$1\" \"$2\" && \"$3\" apply && systemctl disable \"$4\"";
+
+    char *apply_argv[] = {
+        (char *)"sh",
+        (char *)"-c",
+        (char *)script,
+        (char *)"_",
         temporary_path,
         (char *)UNDERVOLT_CONFIG_PATH,
+        state->undervolt_program,
+        (char *)UNDERVOLT_SERVICE_NAME,
         NULL,
     };
     char *detail = NULL;
-    gboolean installed = command_run_pkexec(install_argv, &detail);
+    gboolean ok = command_run_pkexec(apply_argv, &detail);
     g_unlink(temporary_path);
     g_free(temporary_path);
 
-    if (!installed) {
+    if (!ok) {
         set_status(state, detail, TRUE);
         g_free(detail);
         return FALSE;
-    }
-    g_free(detail);
-
-    /* intel-undervolt itself performs the MSR write and reports firmware locks. */
-    char *apply_argv[] = {
-        state->undervolt_program,
-        (char *)"apply",
-        NULL,
-    };
-    if (!command_run_pkexec(apply_argv, &detail)) {
-        set_status(state, detail, TRUE);
-        g_free(detail);
-        return FALSE;
-    }
-    g_free(detail);
-
-    /* Match systemd persistence to the checkbox visible to the user. */
-    gboolean at_boot =
-        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->undervolt_boot_check));
-    char *service_argv_enable[] = {
-        (char *)"systemctl",
-        (char *)"enable",
-        (char *)"--now",
-        (char *)UNDERVOLT_SERVICE_NAME,
-        NULL,
-    };
-    char *service_argv_disable[] = {
-        (char *)"systemctl",
-        (char *)"disable",
-        (char *)UNDERVOLT_SERVICE_NAME,
-        NULL,
-    };
-    char **service_argv = at_boot ? service_argv_enable : service_argv_disable;
-
-    if (!command_run_pkexec(service_argv, &detail)) {
-        char *message = g_strdup_printf(
-            "Undervolt aplicado, mas não foi possível alterar o serviço de boot: %s",
-            detail != NULL ? detail : "erro desconhecido");
-        set_status(state, message, TRUE);
-        g_free(message);
-        g_free(detail);
-        return TRUE; /* Voltage was applied even though persistence failed. */
     }
     g_free(detail);
 
@@ -838,46 +1077,132 @@ static void on_undervolt_refresh(GtkButton *button, gpointer user_data) {
 /* ------------------------------------------------------------------------- */
 
 /*
- * Folha de estilo autocontida.
- *
- * O aplicativo continua usando widgets GTK4 nativos, mas define cards,
- * hierarquia tipográfica e espaçamento próprios para não depender da estética
- * do tema instalado no desktop.
+ * Folha de estilo autocontida com suporte automático a tema claro e escuro.
  */
-static void install_application_css(void) {
-    const char *css =
-        ".app-root { background: #f4f7fb; }"
+static void apply_theme_css(AppState *state) {
+    GtkSettings *settings = gtk_settings_get_default();
+    gboolean prefer_dark = FALSE;
+    if (settings != NULL) {
+        g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark, NULL);
+    }
+
+    const char *dark_css =
+        ".app-root { background: #0f1522; color: #e6edf7; }"
+        ".hero-card, .section-card, .metric-card, .status-banner {"
+        "  background: #172033;"
+        "  border: 1px solid rgba(148, 163, 184, 0.22);"
+        "  border-radius: 16px;"
+        "  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);"
+        "}"
+        ".hero-card { padding: 18px 20px; }"
+        ".section-card { padding: 18px 20px; }"
+        ".metric-card { padding: 14px; min-width: 150px; }"
+        ".status-banner { padding: 14px 16px; }"
+        ".status-error { background: #331c14; border-color: #c2410c; }"
+        ".status-ok { background: #132a1f; border-color: #15803d; }"
+        ".hero-title { font-size: 1.9rem; font-weight: 800; color: #f1f5f9; }"
+        ".hero-subtitle { font-size: 1.0rem; color: #94a3b8; }"
+        ".section-title { font-size: 1.3rem; font-weight: 800; color: #f1f5f9; }"
+        ".section-subtitle { font-size: 0.94rem; color: #94a3b8; }"
+        ".metric-title { font-size: 0.90rem; color: #94a3b8; }"
+        ".metric-value { font-size: 1.45rem; font-weight: 800; color: #f8fafc; }"
+        ".field-label { font-size: 0.98rem; font-weight: 600; color: #e2e8f0; }"
+        ".field-help { font-size: 0.88rem; color: #94a3b8; }"
+        "checkbutton, checkbutton label { color: #e2e8f0; }"
+        "spinbutton, spinbutton text, entry {"
+        "  background: #101827;"
+        "  color: #f8fafc;"
+        "  border-color: rgba(148, 163, 184, 0.30);"
+        "}"
+        ".unit-chip {"
+        "  background: #23304a;"
+        "  color: #e2e8f0;"
+        "  border-radius: 10px;"
+        "  padding: 7px 10px;"
+        "  font-weight: 700;"
+        "}"
+        ".icon-badge {"
+        "  min-width: 36px;"
+        "  min-height: 36px;"
+        "  border-radius: 12px;"
+        "  padding: 8px;"
+        "  font-weight: 800;"
+        "  background: #1e3a5f;"
+        "  color: #93c5fd;"
+        "}"
+        ".badge-green { background: #143324; color: #4ade80; }"
+        ".badge-red { background: #3b1818; color: #f87171; }"
+        ".badge-purple { background: #2e1f4d; color: #c4b5fd; }"
+        ".badge-amber { background: #3a2612; color: #fbbf24; }"
+        ".badge-gray { background: #263145; color: #cbd5e1; }"
+        ".metric-good { border-color: #22c55e; }"
+        ".metric-critical { border-color: #ef4444; background: #24161a; }"
+        ".status-error .status-title { font-size: 1.08rem; font-weight: 800; color: #fed7aa; }"
+        ".status-error .status-message { font-size: 0.96rem; color: #fdba74; }"
+        ".status-ok .status-title { font-size: 1.08rem; font-weight: 800; color: #bbf7d0; }"
+        ".status-ok .status-message { font-size: 0.96rem; color: #86efac; }"
+        ".modern-switcher button {"
+        "  border-radius: 12px;"
+        "  padding: 9px 16px;"
+        "  color: #cbd5e1;"
+        "  background: #172033;"
+        "  border: 1px solid rgba(148, 163, 184, 0.22);"
+        "}"
+        ".modern-switcher button:checked {"
+        "  background: #1e3a8a;"
+        "  color: #ffffff;"
+        "  border-color: #60a5fa;"
+        "  font-weight: 800;"
+        "}"
+        ".action-row button {"
+        "  padding: 10px 16px;"
+        "  border-radius: 12px;"
+        "  color: #f1f5f9;"
+        "  background: #23304a;"
+        "  border: 1px solid rgba(148, 163, 184, 0.28);"
+        "}"
+        ".action-row button.suggested-action {"
+        "  background: #2563eb;"
+        "  border-color: #3b82f6;"
+        "  color: #ffffff;"
+        "  font-weight: 700;"
+        "}"
+        ".field-spin { min-width: 155px; }";
+
+    const char *light_css =
+        ".app-root { background: #f4f7fb; color: #16213e; }"
         ".hero-card, .section-card, .metric-card, .status-banner {"
         "  background: #ffffff;"
         "  border: 1px solid rgba(35, 55, 85, 0.12);"
-        "  border-radius: 18px;"
-        "  box-shadow: 0 8px 26px rgba(31, 44, 86, 0.08);"
+        "  border-radius: 16px;"
+        "  box-shadow: 0 8px 24px rgba(31, 44, 86, 0.08);"
         "}"
-        ".hero-card { padding: 22px; }"
-        ".section-card { padding: 20px; }"
-        ".metric-card { padding: 16px; min-width: 155px; }"
-        ".status-banner { padding: 16px 18px; }"
+        ".hero-card { padding: 18px 20px; }"
+        ".section-card { padding: 18px 20px; }"
+        ".metric-card { padding: 14px; min-width: 150px; }"
+        ".status-banner { padding: 14px 16px; }"
         ".status-error { background: #fff4e8; border-color: #f4b979; }"
-        ".status-ok { background: #edf9f0; border-color: #a9d9b3; }"
-        ".hero-title { font-size: 2.05rem; font-weight: 800; color: #1f2d55; }"
-        ".hero-subtitle { font-size: 1.05rem; color: #687792; }"
-        ".section-title { font-size: 1.35rem; font-weight: 800; color: #24365d; }"
-        ".section-subtitle { font-size: 0.96rem; color: #72809a; }"
-        ".metric-title { font-size: 0.92rem; color: #657391; }"
-        ".metric-value { font-size: 1.60rem; font-weight: 800; color: #16213e; }"
-        ".field-label { font-size: 1rem; font-weight: 600; color: #2b395c; }"
-        ".field-help { font-size: 0.90rem; color: #75819a; }"
+        ".status-ok { background: #edf9f0; border-color: #86efac; }"
+        ".hero-title { font-size: 1.9rem; font-weight: 800; color: #1f2d55; }"
+        ".hero-subtitle { font-size: 1.0rem; color: #687792; }"
+        ".section-title { font-size: 1.3rem; font-weight: 800; color: #24365d; }"
+        ".section-subtitle { font-size: 0.94rem; color: #64748b; }"
+        ".metric-title { font-size: 0.90rem; color: #657391; }"
+        ".metric-value { font-size: 1.45rem; font-weight: 800; color: #16213e; }"
+        ".field-label { font-size: 0.98rem; font-weight: 600; color: #2b395c; }"
+        ".field-help { font-size: 0.88rem; color: #64748b; }"
+        "checkbutton, checkbutton label { color: #2b395c; }"
         ".unit-chip {"
         "  background: #edf2f8;"
         "  color: #344466;"
         "  border-radius: 10px;"
-        "  padding: 8px 10px;"
+        "  padding: 7px 10px;"
         "  font-weight: 700;"
         "}"
         ".icon-badge {"
-        "  min-width: 38px;"
-        "  min-height: 38px;"
-        "  border-radius: 13px;"
+        "  min-width: 36px;"
+        "  min-height: 36px;"
+        "  border-radius: 12px;"
         "  padding: 8px;"
         "  font-weight: 800;"
         "  background: #eaf1ff;"
@@ -886,26 +1211,44 @@ static void install_application_css(void) {
         ".badge-green { background: #eaf8ef; color: #15803d; }"
         ".badge-red { background: #feeceb; color: #c62828; }"
         ".badge-purple { background: #f1ebff; color: #6d28d9; }"
+        ".badge-amber { background: #fef3c7; color: #b45309; }"
         ".badge-gray { background: #edf1f5; color: #475569; }"
-        ".metric-good { border-color: #a9d9b3; }"
+        ".metric-good { border-color: #86efac; }"
         ".metric-critical { border-color: #efc1b9; background: #fffafa; }"
-        ".status-title { font-size: 1.12rem; font-weight: 800; color: #8a3c00; }"
-        ".status-message { font-size: 0.98rem; color: #95460d; }"
-        ".modern-switcher button { border-radius: 12px; padding: 10px 18px; }"
+        ".status-error .status-title { font-size: 1.08rem; font-weight: 800; color: #8a3c00; }"
+        ".status-error .status-message { font-size: 0.96rem; color: #95460d; }"
+        ".status-ok .status-title { font-size: 1.08rem; font-weight: 800; color: #14532d; }"
+        ".status-ok .status-message { font-size: 0.96rem; color: #166534; }"
+        ".modern-switcher button { border-radius: 12px; padding: 9px 16px; color: #334155; }"
         ".modern-switcher button:checked {"
         "  background: #eaf1ff;"
         "  color: #1d4ed8;"
         "  font-weight: 800;"
         "}"
-        ".action-row button { padding: 11px 17px; border-radius: 13px; }"
-        ".field-spin { min-width: 165px; }";
+        ".action-row button { padding: 10px 16px; border-radius: 12px; }"
+        ".field-spin { min-width: 155px; }";
 
-    GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(provider, css, -1);
-    gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-                                               GTK_STYLE_PROVIDER(provider),
-                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(provider);
+    const char *css = prefer_dark ? dark_css : light_css;
+    if (state->css_provider == NULL) {
+        state->css_provider = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+                                                   GTK_STYLE_PROVIDER(state->css_provider),
+                                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+
+#if GTK_CHECK_VERSION(4, 12, 0)
+    gtk_css_provider_load_from_string(state->css_provider, css);
+#else
+    gtk_css_provider_load_from_data(state->css_provider, css, -1);
+#endif
+}
+
+static void on_prefer_dark_theme_changed(GObject *object,
+                                        GParamSpec *pspec,
+                                        gpointer user_data) {
+    (void)object;
+    (void)pspec;
+    apply_theme_css(user_data);
 }
 
 /* Cria um label com classe visual e alinhamento previsíveis. */
@@ -927,16 +1270,18 @@ static GtkWidget *icon_badge(const char *text, const char *extra_class) {
     return badge;
 }
 
-/* Card reutilizável para as cinco métricas principais. */
+/* Card reutilizável para as métricas principais. */
 static GtkWidget *metric_card(const char *icon,
                               const char *badge_class,
                               const char *title,
-                              GtkWidget **value_label) {
+                              GtkWidget **value_label,
+                              GtkWidget **badge_out) {
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_add_css_class(card, "metric-card");
     gtk_widget_set_hexpand(card, TRUE);
 
-    gtk_box_append(GTK_BOX(card), icon_badge(icon, badge_class));
+    GtkWidget *badge = icon_badge(icon, badge_class);
+    gtk_box_append(GTK_BOX(card), badge);
 
     GtkWidget *text = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_box_append(GTK_BOX(text), styled_label(title, "metric-title", 0.0F));
@@ -948,6 +1293,9 @@ static GtkWidget *metric_card(const char *icon,
 
     if (value_label != NULL) {
         *value_label = value;
+    }
+    if (badge_out != NULL) {
+        *badge_out = badge;
     }
     return card;
 }
@@ -1019,7 +1367,7 @@ static GtkWidget *build_hero_header(void) {
     gtk_box_append(GTK_BOX(titles),
                    styled_label("CPU Switch Control", "hero-title", 0.0F));
     gtk_box_append(GTK_BOX(titles),
-                   styled_label("Alterna automaticamente entre dois clocks conforme o uso total da CPU.",
+                   styled_label("Gerencia troca dinâmica de clock, limite de potência (W) e undervolt Intel.",
                                 "hero-subtitle",
                                 0.0F));
     gtk_box_append(GTK_BOX(header), titles);
@@ -1033,7 +1381,8 @@ static GtkWidget *build_status_banner(AppState *state) {
     gtk_widget_set_visible(banner, FALSE);
     state->status_box = banner;
 
-    gtk_box_append(GTK_BOX(banner), icon_badge("!", "badge-red"));
+    state->status_badge = icon_badge("!", "badge-red");
+    gtk_box_append(GTK_BOX(banner), state->status_badge);
 
     GtkWidget *text = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
     state->status_title_label = styled_label("", "status-title", 0.0F);
@@ -1045,28 +1394,37 @@ static GtkWidget *build_status_banner(AppState *state) {
     return banner;
 }
 
-/* Cards de resumo; permanecem visíveis ao alternar entre Frequência e Tensão. */
+/* Cards de resumo responsivos; permanecem visíveis ao alternar entre as abas. */
 static GtkWidget *build_metric_cards(AppState *state) {
-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_widget_set_hexpand(row, TRUE);
+    GtkWidget *flow = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(flow), GTK_SELECTION_NONE);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(flow), TRUE);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(flow), 2);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(flow), 3);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(flow), 10);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(flow), 10);
+    gtk_widget_set_hexpand(flow, TRUE);
 
     state->service_card =
-        metric_card("S", "badge-red", "Serviço", &state->service_label);
+        metric_card("S", "badge-red", "Serviço", &state->service_label, &state->service_badge);
     GtkWidget *usage =
-        metric_card("%", "badge-green", "Uso atual da CPU", &state->usage_label);
+        metric_card("%", "badge-green", "Uso atual da CPU", &state->usage_label, NULL);
     GtkWidget *frequency =
-        metric_card("Hz", NULL, "Frequência atual", &state->frequency_label);
+        metric_card("Hz", NULL, "Frequência atual", &state->frequency_label, NULL);
+    GtkWidget *power =
+        metric_card("W", "badge-amber", "Limite de potência", &state->power_metric_label, NULL);
     GtkWidget *range =
-        metric_card("↔", "badge-purple", "Faixa comum", &state->range_label);
+        metric_card("↔", "badge-purple", "Faixa comum", &state->range_label, NULL);
     GtkWidget *policies =
-        metric_card("#", "badge-gray", "Políticas", &state->policy_label);
+        metric_card("#", "badge-gray", "Políticas", &state->policy_label, NULL);
 
-    gtk_box_append(GTK_BOX(row), state->service_card);
-    gtk_box_append(GTK_BOX(row), usage);
-    gtk_box_append(GTK_BOX(row), frequency);
-    gtk_box_append(GTK_BOX(row), range);
-    gtk_box_append(GTK_BOX(row), policies);
-    return row;
+    gtk_flow_box_insert(GTK_FLOW_BOX(flow), state->service_card, -1);
+    gtk_flow_box_insert(GTK_FLOW_BOX(flow), usage, -1);
+    gtk_flow_box_insert(GTK_FLOW_BOX(flow), frequency, -1);
+    gtk_flow_box_insert(GTK_FLOW_BOX(flow), power, -1);
+    gtk_flow_box_insert(GTK_FLOW_BOX(flow), range, -1);
+    gtk_flow_box_insert(GTK_FLOW_BOX(flow), policies, -1);
+    return flow;
 }
 
 /* Monta todos os widgets da aba Frequência e conecta seus callbacks. */
@@ -1162,6 +1520,97 @@ static GtkWidget *build_frequency_page(AppState *state) {
     gtk_box_append(GTK_BOX(actions), refresh);
 
     gtk_box_append(GTK_BOX(content), actions);
+    gtk_box_append(GTK_BOX(page), card);
+    return page;
+}
+
+/* Monta a aba Potência para configurar o teto em Watts via Linux RAPL (PL1/PL2). */
+static GtkWidget *build_power_page(AppState *state) {
+    GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(page, 4);
+
+    GtkWidget *content = NULL;
+    GtkWidget *card =
+        section_card("W",
+                     "badge-amber",
+                     "Limite máximo de potência (RAPL)",
+                     "Define um teto em Watts (PL1/PL2) no hardware. O daemon aplica na inicialização e reaplica após suspensão.",
+                     &content);
+
+    state->power_backend_label =
+        styled_label("Linux RAPL: detectando...", "field-help", 0.0F);
+    gtk_label_set_wrap(GTK_LABEL(state->power_backend_label), TRUE);
+    gtk_box_append(GTK_BOX(content), state->power_backend_label);
+
+    state->power_controls = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+
+    state->power_enable_check =
+        gtk_check_button_new_with_label("Ativar limite máximo de potência (PL1 / PL2)");
+    g_signal_connect(state->power_enable_check,
+                     "toggled",
+                     G_CALLBACK(on_power_enable_toggled),
+                     state);
+    gtk_box_append(GTK_BOX(state->power_controls), state->power_enable_check);
+
+    state->power_sync_pl2_check =
+        gtk_check_button_new_with_label("Travar pico curto (PL2) igual ao teto contínuo (PL1)");
+    g_signal_connect(state->power_sync_pl2_check,
+                     "toggled",
+                     G_CALLBACK(on_power_sync_toggled),
+                     state);
+    gtk_box_append(GTK_BOX(state->power_controls), state->power_sync_pl2_check);
+
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 14);
+
+    state->power_pl1_spin =
+        form_spin_row(grid,
+                      0,
+                      "Potência contínua (PL1)",
+                      "Teto sustentado (long_term). Abaixo dele o clock não é limitado.",
+                      "W",
+                      (double)CPU_POWER_LIMIT_MIN_W,
+                      (double)CPU_POWER_LIMIT_MAX_W,
+                      5.0,
+                      0);
+    g_signal_connect(state->power_pl1_spin,
+                     "value-changed",
+                     G_CALLBACK(on_power_pl1_changed),
+                     state);
+
+    state->power_pl2_spin =
+        form_spin_row(grid,
+                      1,
+                      "Potência de pico (PL2)",
+                      "Teto para rajadas curtas (short_term). Igual ao PL1 nunca ultrapassa o limite.",
+                      "W",
+                      (double)CPU_POWER_LIMIT_MIN_W,
+                      (double)CPU_POWER_LIMIT_MAX_W,
+                      5.0,
+                      0);
+    gtk_box_append(GTK_BOX(state->power_controls), grid);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9);
+    gtk_widget_add_css_class(actions, "action-row");
+    GtkWidget *apply = gtk_button_new_with_label("Salvar e aplicar");
+    GtkWidget *restore = gtk_button_new_with_label("Restaurar padrão da CPU");
+    GtkWidget *read = gtk_button_new_with_label("Ler hardware");
+    gtk_widget_add_css_class(apply, "suggested-action");
+
+    g_signal_connect(apply, "clicked", G_CALLBACK(on_power_save_apply), state);
+    g_signal_connect(restore, "clicked", G_CALLBACK(on_power_restore_defaults), state);
+    g_signal_connect(read, "clicked", G_CALLBACK(on_power_read), state);
+
+    gtk_box_append(GTK_BOX(actions), apply);
+    gtk_box_append(GTK_BOX(actions), restore);
+    GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(spacer, TRUE);
+    gtk_box_append(GTK_BOX(actions), spacer);
+    gtk_box_append(GTK_BOX(actions), read);
+    gtk_box_append(GTK_BOX(state->power_controls), actions);
+
+    gtk_box_append(GTK_BOX(content), state->power_controls);
     gtk_box_append(GTK_BOX(page), card);
     return page;
 }
@@ -1271,6 +1720,17 @@ static void app_state_free(gpointer data) {
     if (state->service_timer != 0) {
         g_source_remove(state->service_timer);
     }
+    if (state->dark_theme_signal_id != 0) {
+        GtkSettings *settings = gtk_settings_get_default();
+        if (settings != NULL) {
+            g_signal_handler_disconnect(settings, state->dark_theme_signal_id);
+        }
+    }
+    if (state->css_provider != NULL) {
+        gtk_style_context_remove_provider_for_display(gdk_display_get_default(),
+                                                      GTK_STYLE_PROVIDER(state->css_provider));
+        g_clear_object(&state->css_provider);
+    }
     g_free(state->undervolt_program);
     g_free(state);
 }
@@ -1278,6 +1738,12 @@ static void app_state_free(gpointer data) {
 /* Cria o estado da aplicação, monta a janela, carrega configuração e inicia atualizações periódicas. */
 static void activate(GtkApplication *application, gpointer user_data) {
     (void)user_data;
+
+    GtkWindow *existing = gtk_application_get_active_window(application);
+    if (existing != NULL) {
+        gtk_window_present(existing);
+        return;
+    }
 
     AppState *state = g_new0(AppState, 1);
 
@@ -1289,11 +1755,19 @@ static void activate(GtkApplication *application, gpointer user_data) {
         cpu_config_defaults(&state->config);
     }
 
-    install_application_css();
+    apply_theme_css(state);
+    GtkSettings *settings = gtk_settings_get_default();
+    if (settings != NULL) {
+        state->dark_theme_signal_id =
+            g_signal_connect(settings,
+                             "notify::gtk-application-prefer-dark-theme",
+                             G_CALLBACK(on_prefer_dark_theme_changed),
+                             state);
+    }
 
     state->window = gtk_application_window_new(application);
     gtk_window_set_title(GTK_WINDOW(state->window), "CPU Switch Control");
-    gtk_window_set_default_size(GTK_WINDOW(state->window), 1220, 860);
+    gtk_window_set_default_size(GTK_WINDOW(state->window), 980, 760);
     g_object_set_data_full(G_OBJECT(state->window), "cpu-switch-state", state, app_state_free);
 
     GtkWidget *scroller = gtk_scrolled_window_new();
@@ -1318,8 +1792,10 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_stack_set_transition_duration(GTK_STACK(stack), 160);
 
     GtkWidget *frequency_page = build_frequency_page(state);
+    GtkWidget *power_page = build_power_page(state);
     GtkWidget *undervolt_page = build_undervolt_page(state);
     gtk_stack_add_titled(GTK_STACK(stack), frequency_page, "frequency", "Frequência");
+    gtk_stack_add_titled(GTK_STACK(stack), power_page, "power", "Potência");
     gtk_stack_add_titled(GTK_STACK(stack), undervolt_page, "voltage", "Tensão");
 
     GtkWidget *switcher = gtk_stack_switcher_new();
@@ -1334,6 +1810,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(root), stack);
 
     refresh_hardware_detection(state, FALSE);
+    refresh_power_backend(state, FALSE);
     refresh_undervolt_backend(state);
 
     if (config_error[0] != '\0') {

@@ -46,10 +46,10 @@ $(GUI): $(GUI_SOURCES) src/config.h src/cpu_linux.h src/command.h src/undervolt.
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GTK_CFLAGS) $(GUI_SOURCES) -o $@ $(GTK_LIBS) -lm
 
 $(DAEMON): $(DAEMON_SOURCES) src/config.h src/cpu_linux.h src/numeric_ascii.h | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(DAEMON_SOURCES) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(DAEMON_SOURCES) -o $@ -lm
 
 $(TEST_CONFIG): tests/test_config.c src/config.c src/config.h src/numeric_ascii.c src/numeric_ascii.h | $(BUILD_DIR)
-	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_config.c src/config.c src/numeric_ascii.c -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_config.c src/config.c src/numeric_ascii.c -o $@ -lm
 
 $(TEST_UNDERVOLT): tests/test_undervolt.c src/undervolt.c src/undervolt.h src/numeric_ascii.c src/numeric_ascii.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) tests/test_undervolt.c src/undervolt.c src/numeric_ascii.c -o $@ -lm

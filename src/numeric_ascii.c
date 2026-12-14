@@ -11,7 +11,9 @@
  * temporária e limitada à conversão necessária.
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "numeric_ascii.h"
 

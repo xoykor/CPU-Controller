@@ -18,12 +18,18 @@
  * to inspect by hand and preserves compatibility with the previous Rust/Python
  * version of CPU Switch Control.
  */
+#define CPU_POWER_LIMIT_MIN_W 15U
+#define CPU_POWER_LIMIT_MAX_W 500U
+
 typedef struct {
     double low_threshold_pct;
     double high_threshold_pct;
     uint64_t low_frequency_khz;
     uint64_t high_frequency_khz;
     uint64_t interval_ms;
+    int power_limit_enabled;
+    uint64_t power_limit_pl1_w;
+    uint64_t power_limit_pl2_w;
 } CpuConfig;
 
 /* Fill a configuration structure with safe, conservative defaults. */

@@ -23,6 +23,7 @@ A interface gráfica roda como usuário comum; operações privilegiadas são el
 - Detecta automaticamente as políticas `cpufreq` e a faixa comum de frequência.
 - Exibe uso e frequência atuais.
 - Alterna entre clock de baixa e alta carga com histerese configurável.
+- **Limite de potência (PL1 / PL2 em Watts)** via Linux RAPL (`/sys/class/powercap`), aplicado pelo daemon na inicialização e reaplicado após suspensão.
 - Mantém compatibilidade com `/etc/cpu-clock-switch.json` das versões anteriores.
 - Painel de undervolt Intel com CPU, GPU, CPU Cache, System Agent e Analog I/O.
 - Usa `intel-undervolt` como backend quando ele está instalado e o firmware permite.

@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define DEFAULT_CONFIG_PATH "/etc/cpu-clock-switch.json"
@@ -66,7 +67,18 @@ static CpuConfig load_runtime_config(const char *path) {
 }
 
 /* Carrega configuração, coleta amostras de uso e mantém a máquina no estado LOW/HIGH usando histerese. */
-int main(void) {
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
+    if (argc == 2 && strcmp(argv[1], "--restore-power") == 0) {
+        char error[256] = {0};
+        if (cpu_linux_restore_default_power_limits(error, sizeof(error)) != 0) {
+            fprintf(stderr, "cpu-clock-switch: %s\n", error);
+            return 1;
+        }
+        return 0;
+    }
+
     const char *config_path = getenv("CPU_CLOCK_SWITCH_CONFIG");
     if (config_path == NULL || *config_path == '\0') {
         config_path = DEFAULT_CONFIG_PATH;
@@ -94,6 +106,20 @@ int main(void) {
             "cpu-clock-switch: controlando %zu política(s) cpufreq\n",
             policy_count);
 
+    if (config.power_limit_enabled) {
+        if (cpu_linux_set_power_limits(config.power_limit_pl1_w,
+                                       config.power_limit_pl2_w,
+                                       error,
+                                       sizeof(error)) == 0) {
+            fprintf(stdout,
+                    "cpu-clock-switch: limite de potência aplicado (PL1=%llu W, PL2=%llu W)\n",
+                    (unsigned long long)config.power_limit_pl1_w,
+                    (unsigned long long)config.power_limit_pl2_w);
+        } else {
+            fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        }
+    }
+
     struct sigaction action = {0};
     action.sa_handler = handle_stop_signal;
     sigemptyset(&action.sa_mask);
@@ -112,10 +138,35 @@ int main(void) {
         STATE_HIGH,
     } state = STATE_UNKNOWN;
 
+    uint64_t power_check_ms = 0;
+
     while (running) {
         sleep_ms(config.interval_ms);
         if (!running) {
             break;
+        }
+
+        power_check_ms += config.interval_ms;
+        if (config.power_limit_enabled && power_check_ms >= 5000U) {
+            power_check_ms = 0;
+            CpuPowerLimits limits;
+            if (cpu_linux_read_power_limits(&limits, error, sizeof(error)) == 0 &&
+                limits.available) {
+                uint64_t want_pl1 = config.power_limit_pl1_w * 1000000ULL;
+                uint64_t want_pl2 = config.power_limit_pl2_w * 1000000ULL;
+                uint64_t diff_pl1 = limits.pl1_uw > want_pl1 ? limits.pl1_uw - want_pl1
+                                                             : want_pl1 - limits.pl1_uw;
+                uint64_t diff_pl2 = limits.pl2_uw > want_pl2 ? limits.pl2_uw - want_pl2
+                                                             : want_pl2 - limits.pl2_uw;
+                if (diff_pl1 > 1000000ULL || (limits.has_pl2 && diff_pl2 > 1000000ULL)) {
+                    if (cpu_linux_set_power_limits(config.power_limit_pl1_w,
+                                                   config.power_limit_pl2_w,
+                                                   error,
+                                                   sizeof(error)) != 0) {
+                        fprintf(stderr, "cpu-clock-switch: %s\n", error);
+                    }
+                }
+            }
         }
 
         CpuTimes current;

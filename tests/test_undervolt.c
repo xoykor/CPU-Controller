@@ -137,6 +137,35 @@ int main(void) {
     unlink(masked_source);
     unlink(masked_destination);
 
+    /* 5) Arquivo sem quebra de linha final e com entrada duplicada deve gerar saída limpa. */
+    char nl_source[] = "/tmp/intel-undervolt-nl-source-XXXXXX";
+    int nl_source_fd = mkstemp(nl_source);
+    assert(nl_source_fd >= 0);
+    FILE *nl_source_file = fdopen(nl_source_fd, "w");
+    assert(nl_source_file != NULL);
+    fputs("undervolt 0 'CPU' -10\nundervolt 0 'CPU' -15\ninterval 5000", nl_source_file);
+    fclose(nl_source_file);
+
+    char nl_dest[] = "/tmp/intel-undervolt-nl-dest-XXXXXX";
+    int nl_dest_fd = mkstemp(nl_dest);
+    assert(nl_dest_fd >= 0);
+    close(nl_dest_fd);
+
+    double nl_offsets[UNDERVOLT_DOMAIN_COUNT] = {-50.0, 0.0, -40.0, 0.0, 0.0};
+    unsigned char nl_present[UNDERVOLT_DOMAIN_COUNT] = {1, 0, 1, 0, 0};
+    assert(undervolt_write_config_copy_masked(nl_source,
+                                              nl_dest,
+                                              nl_offsets,
+                                              nl_present,
+                                              error,
+                                              sizeof(error)) == 0);
+    char *nl_rewritten = read_file(nl_dest);
+    assert(strstr(nl_rewritten, "interval 5000\nundervolt 2 'CPU Cache' -40.00\n") != NULL);
+    assert(strstr(nl_rewritten, "-15") == NULL);
+    free(nl_rewritten);
+    unlink(nl_source);
+    unlink(nl_dest);
+
     unlink(source);
     unlink(destination);
     puts("undervolt tests: ok");
