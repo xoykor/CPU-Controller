@@ -181,6 +181,56 @@ static int parse_u64_field(const char *json, const char *key, uint64_t *value) {
     return 1;
 }
 
+/* Lê uma string simples entre aspas do JSON. */
+static int parse_string_field(const char *json,
+                              const char *key,
+                              char *out,
+                              size_t out_size) {
+    const char *position = find_json_value(json, key);
+    if (position == NULL) {
+        return 0;
+    }
+
+    while (isspace((unsigned char)*position)) {
+        ++position;
+    }
+    if (*position != '"') {
+        return -1;
+    }
+    ++position;
+
+    const char *end = strchr(position, '"');
+    if (end == NULL || end == position) {
+        return -1;
+    }
+
+    size_t len = (size_t)(end - position);
+    if (len >= out_size) {
+        return -1;
+    }
+
+    memcpy(out, position, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static int is_valid_governor_name(const char *name) {
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    size_t len = 0;
+    for (const char *p = name; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!isalnum(c) && c != '_' && c != '-') {
+            return 0;
+        }
+        if (++len >= CPU_GOVERNOR_MAX_LEN) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Public configuration API                                                   */
 /* ------------------------------------------------------------------------- */
@@ -191,6 +241,7 @@ void cpu_config_defaults(CpuConfig *config) {
         return;
     }
 
+    snprintf(config->governor, sizeof(config->governor), "%s", CPU_GOVERNOR_THRESHOLDS);
     config->low_threshold_pct = 6.0;
     config->high_threshold_pct = 10.0;
     config->low_frequency_khz = 1200000;
@@ -226,6 +277,10 @@ int cpu_config_load(const char *path,
     }
 
     int invalid = 0;
+    invalid |= parse_string_field(json,
+                                  "governor",
+                                  config->governor,
+                                  sizeof(config->governor)) < 0;
     invalid |= parse_double_field(json, "low_threshold_pct", &config->low_threshold_pct) < 0;
     invalid |= parse_double_field(json, "high_threshold_pct", &config->high_threshold_pct) < 0;
     invalid |= parse_u64_field(json, "low_frequency_khz", &config->low_frequency_khz) < 0;
@@ -299,6 +354,7 @@ int cpu_config_write(const char *path,
 
     int written = fprintf(file,
                           "{\n"
+                          "  \"governor\": \"%s\",\n"
                           "  \"low_threshold_pct\": %s,\n"
                           "  \"high_threshold_pct\": %s,\n"
                           "  \"low_frequency_khz\": %llu,\n"
@@ -311,6 +367,7 @@ int cpu_config_write(const char *path,
                           "  \"per_core_low_threshold_pct\": %s,\n"
                           "  \"per_core_high_threshold_pct\": %s\n"
                           "}\n",
+                          config->governor[0] != '\0' ? config->governor : CPU_GOVERNOR_THRESHOLDS,
                           low_threshold,
                           high_threshold,
                           (unsigned long long)config->low_frequency_khz,
@@ -342,38 +399,70 @@ int cpu_config_validate(const CpuConfig *config,
         return -1;
     }
 
-    if (!isfinite(config->low_threshold_pct) ||
-        config->low_threshold_pct < 0.0 ||
-        config->low_threshold_pct >= 100.0) {
-        set_error(error, error_size, "O limite inferior deve estar entre 0 e 99%.");
-        return -1;
-    }
-    if (!isfinite(config->high_threshold_pct) ||
-        config->high_threshold_pct <= 0.0 ||
-        config->high_threshold_pct > 100.0) {
-        set_error(error, error_size, "O limite superior deve estar entre 1 e 100%.");
-        return -1;
-    }
-    if (config->low_threshold_pct >= config->high_threshold_pct) {
-        set_error(error, error_size, "O limite inferior precisa ser menor que o superior.");
-        return -1;
-    }
-    if (config->low_frequency_khz > config->high_frequency_khz) {
-        set_error(error, error_size, "A frequência baixa precisa ser menor ou igual à alta.");
-        return -1;
-    }
-    if (config->interval_ms < 100 || config->interval_ms > 5000) {
-        set_error(error, error_size, "O intervalo deve ficar entre 100 e 5000 ms.");
+    if (!is_valid_governor_name(config->governor)) {
+        set_error(error, error_size, "Nome de governor inválido.");
         return -1;
     }
 
-    if (check_range &&
-        (config->low_frequency_khz < min_khz ||
-         config->low_frequency_khz > max_khz ||
-         config->high_frequency_khz < min_khz ||
-         config->high_frequency_khz > max_khz)) {
-        set_error(error, error_size, "As frequências escolhidas estão fora da faixa detectada.");
-        return -1;
+    if (strcmp(config->governor, CPU_GOVERNOR_THRESHOLDS) == 0) {
+        if (!isfinite(config->low_threshold_pct) ||
+            config->low_threshold_pct < 0.0 ||
+            config->low_threshold_pct >= 100.0) {
+            set_error(error, error_size, "O limite inferior deve estar entre 0 e 99%.");
+            return -1;
+        }
+        if (!isfinite(config->high_threshold_pct) ||
+            config->high_threshold_pct <= 0.0 ||
+            config->high_threshold_pct > 100.0) {
+            set_error(error, error_size, "O limite superior deve estar entre 1 e 100%.");
+            return -1;
+        }
+        if (config->low_threshold_pct >= config->high_threshold_pct) {
+            set_error(error, error_size, "O limite inferior precisa ser menor que o superior.");
+            return -1;
+        }
+        if (config->low_frequency_khz > config->high_frequency_khz) {
+            set_error(error, error_size, "A frequência baixa precisa ser menor ou igual à alta.");
+            return -1;
+        }
+        if (config->interval_ms < 100 || config->interval_ms > 5000) {
+            set_error(error, error_size, "O intervalo deve ficar entre 100 e 5000 ms.");
+            return -1;
+        }
+
+        if (check_range &&
+            (config->low_frequency_khz < min_khz ||
+             config->low_frequency_khz > max_khz ||
+             config->high_frequency_khz < min_khz ||
+             config->high_frequency_khz > max_khz)) {
+            set_error(error, error_size, "As frequências escolhidas estão fora da faixa detectada.");
+            return -1;
+        }
+
+        if (config->per_core_enabled) {
+            if (!isfinite(config->per_core_low_threshold_pct) ||
+                config->per_core_low_threshold_pct < 0.0 ||
+                config->per_core_low_threshold_pct >= 100.0) {
+                set_error(error,
+                          error_size,
+                          "O limite inferior por núcleo deve estar entre 0 e 99%.");
+                return -1;
+            }
+            if (!isfinite(config->per_core_high_threshold_pct) ||
+                config->per_core_high_threshold_pct <= 0.0 ||
+                config->per_core_high_threshold_pct > 100.0) {
+                set_error(error,
+                          error_size,
+                          "O limite superior por núcleo deve estar entre 1 e 100%.");
+                return -1;
+            }
+            if (config->per_core_low_threshold_pct >= config->per_core_high_threshold_pct) {
+                set_error(error,
+                          error_size,
+                          "O limite inferior por núcleo precisa ser menor que o superior.");
+                return -1;
+            }
+        }
     }
 
     if (config->power_limit_enabled) {
@@ -403,31 +492,6 @@ int cpu_config_validate(const CpuConfig *config,
             set_error(error,
                       error_size,
                       "A potência de pico (PL2) precisa ser maior ou igual à contínua (PL1).");
-            return -1;
-        }
-    }
-
-    if (config->per_core_enabled) {
-        if (!isfinite(config->per_core_low_threshold_pct) ||
-            config->per_core_low_threshold_pct < 0.0 ||
-            config->per_core_low_threshold_pct >= 100.0) {
-            set_error(error,
-                      error_size,
-                      "O limite inferior por núcleo deve estar entre 0 e 99%.");
-            return -1;
-        }
-        if (!isfinite(config->per_core_high_threshold_pct) ||
-            config->per_core_high_threshold_pct <= 0.0 ||
-            config->per_core_high_threshold_pct > 100.0) {
-            set_error(error,
-                      error_size,
-                      "O limite superior por núcleo deve estar entre 1 e 100%.");
-            return -1;
-        }
-        if (config->per_core_low_threshold_pct >= config->per_core_high_threshold_pct) {
-            set_error(error,
-                      error_size,
-                      "O limite inferior por núcleo precisa ser menor que o superior.");
             return -1;
         }
     }

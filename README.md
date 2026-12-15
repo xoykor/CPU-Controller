@@ -22,6 +22,7 @@ A interface gráfica roda como usuário comum; operações privilegiadas são el
 
 - Detecta automaticamente as políticas `cpufreq` e a faixa comum de frequência.
 - Exibe uso e frequência atuais.
+- Seletor de **governor da CPU** (`Limiares (CPU Switch)` ou governors nativos do kernel como `schedutil` e `performance`).
 - Alterna entre clock de baixa e alta carga com histerese configurável.
 - **Boost opcional por núcleo físico**: eleva núcleos físicos individuais (agrupando irmãos SMT/Hyper-Threading) quando sua carga própria ultrapassa o limiar configurado, mantendo a regra global acima do limite superior.
 - **Limite de potência (PL1 / PL2 em Watts)** via Linux RAPL (`/sys/class/powercap`), aplicado pelo daemon na inicialização e reaplicado após suspensão.

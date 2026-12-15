@@ -20,8 +20,11 @@
  */
 #define CPU_POWER_LIMIT_MIN_W 15U
 #define CPU_POWER_LIMIT_MAX_W 500U
+#define CPU_GOVERNOR_MAX_LEN 32U
+#define CPU_GOVERNOR_THRESHOLDS "thresholds"
 
 typedef struct {
+    char governor[CPU_GOVERNOR_MAX_LEN];
     double low_threshold_pct;
     double high_threshold_pct;
     uint64_t low_frequency_khz;

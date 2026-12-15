@@ -98,6 +98,28 @@ int cpu_linux_set_all_policy_frequency(uint64_t target_khz,
 /* Return 1 when /proc/cpuinfo reports GenuineIntel, 0 otherwise. */
 int cpu_linux_is_intel(void);
 
+#define CPU_MAX_GOVERNORS 16U
+
+/* List available cpufreq governors from the first usable policy. */
+int cpu_linux_list_governors(char governors[CPU_MAX_GOVERNORS][32],
+                               size_t *count,
+                               char *error,
+                               size_t error_size);
+
+/* Read the active cpufreq governor from the first usable policy. */
+int cpu_linux_read_current_governor(char *governor,
+                                    size_t governor_size,
+                                    char *error,
+                                    size_t error_size);
+
+/* Apply GOVERNOR to scaling_governor across all cpufreq policies. */
+int cpu_linux_set_all_governor(const char *governor,
+                               char *error,
+                               size_t error_size);
+
+/* Restore full hardware [cpuinfo_min_freq, cpuinfo_max_freq] across all policies. */
+int cpu_linux_restore_all_frequency_range(char *error, size_t error_size);
+
 /* Snapshot of Linux RAPL package power limits (in microwatts). */
 typedef struct {
     int available;

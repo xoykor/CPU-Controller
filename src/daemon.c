@@ -106,25 +106,41 @@ int main(int argc, char **argv) {
             "cpu-clock-switch: controlando %zu política(s) cpufreq\n",
             policy_count);
 
+    int use_thresholds = strcmp(config.governor, CPU_GOVERNOR_THRESHOLDS) == 0;
     CpuCoreTopology topology = {0};
-    if (cpu_linux_detect_core_topology(&topology, error, sizeof(error)) != 0) {
-        fprintf(stderr, "cpu-clock-switch: %s\n", error);
-        return 1;
-    }
+    int *core_states = NULL;
 
-    int *core_states = calloc(topology.group_count, sizeof(int));
-    if (core_states == NULL) {
-        fprintf(stderr, "cpu-clock-switch: memória insuficiente para estados por núcleo\n");
-        cpu_linux_free_core_topology(&topology);
-        return 1;
-    }
+    if (use_thresholds) {
+        if (cpu_linux_detect_core_topology(&topology, error, sizeof(error)) != 0) {
+            fprintf(stderr, "cpu-clock-switch: %s\n", error);
+            return 1;
+        }
 
-    if (config.per_core_enabled) {
-        fprintf(stdout,
-                "cpu-clock-switch: boost por núcleo ativo (%zu núcleo(s) físico(s), %.1f%% / %.1f%%)\n",
-                topology.group_count,
-                config.per_core_low_threshold_pct,
-                config.per_core_high_threshold_pct);
+        core_states = calloc(topology.group_count, sizeof(int));
+        if (core_states == NULL) {
+            fprintf(stderr, "cpu-clock-switch: memória insuficiente para estados por núcleo\n");
+            cpu_linux_free_core_topology(&topology);
+            return 1;
+        }
+
+        if (config.per_core_enabled) {
+            fprintf(stdout,
+                    "cpu-clock-switch: boost por núcleo ativo (%zu núcleo(s) físico(s), %.1f%% / %.1f%%)\n",
+                    topology.group_count,
+                    config.per_core_low_threshold_pct,
+                    config.per_core_high_threshold_pct);
+        }
+    } else {
+        if (cpu_linux_restore_all_frequency_range(error, sizeof(error)) != 0) {
+            fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        }
+        if (cpu_linux_set_all_governor(config.governor, error, sizeof(error)) == 0) {
+            fprintf(stdout,
+                    "cpu-clock-switch: governor nativo aplicado (%s) com faixa completa de frequência\n",
+                    config.governor);
+        } else {
+            fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        }
     }
 
     if (config.power_limit_enabled) {
@@ -147,8 +163,8 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
 
-    CpuStatSnapshot previous;
-    if (cpu_linux_read_stat_snapshot(&previous, error, sizeof(error)) != 0) {
+    CpuStatSnapshot previous = {0};
+    if (use_thresholds && cpu_linux_read_stat_snapshot(&previous, error, sizeof(error)) != 0) {
         fprintf(stderr, "cpu-clock-switch: %s\n", error);
         free(core_states);
         cpu_linux_free_core_topology(&topology);
@@ -162,14 +178,15 @@ int main(int argc, char **argv) {
     } state = STATE_UNKNOWN;
 
     uint64_t power_check_ms = 0;
+    uint64_t loop_ms = use_thresholds ? config.interval_ms : 1000U;
 
     while (running) {
-        sleep_ms(config.interval_ms);
+        sleep_ms(loop_ms);
         if (!running) {
             break;
         }
 
-        power_check_ms += config.interval_ms;
+        power_check_ms += loop_ms;
         if (config.power_limit_enabled && power_check_ms >= 5000U) {
             power_check_ms = 0;
             CpuPowerLimits limits;
@@ -190,6 +207,10 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+        }
+
+        if (!use_thresholds) {
+            continue;
         }
 
         CpuStatSnapshot current;

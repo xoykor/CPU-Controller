@@ -65,10 +65,15 @@ typedef struct {
     GtkWidget *low_frequency_spin;
     GtkWidget *high_frequency_spin;
     GtkWidget *interval_spin;
+    GtkWidget *governor_dropdown;
+    GtkWidget *governor_help_label;
+    GtkWidget *thresholds_panel;
     GtkWidget *per_core_enable_check;
     GtkWidget *per_core_low_threshold_spin;
     GtkWidget *per_core_high_threshold_spin;
     GtkWidget *frequency_controls;
+    char available_governors[CPU_MAX_GOVERNORS][32];
+    size_t available_governor_count;
 
     /* Power limit page */
     GtkWidget *power_backend_label;
@@ -190,6 +195,89 @@ static void normalize_config_to_hardware(AppState *state) {
     }
 }
 
+static void update_governor_panel_state(AppState *state) {
+    if (state->governor_dropdown == NULL) {
+        return;
+    }
+
+    guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(state->governor_dropdown));
+    gboolean use_thresholds = (selected == 0);
+    gtk_widget_set_visible(state->thresholds_panel, use_thresholds);
+
+    if (use_thresholds) {
+        gtk_label_set_text(
+            GTK_LABEL(state->governor_help_label),
+            "Modo Limiares: o daemon alterna os clocks conforme os limiares abaixo.");
+    } else if (selected <= state->available_governor_count) {
+        const char *gov = state->available_governors[selected - 1];
+        char *text = NULL;
+        if (strcmp(gov, "schedutil") == 0) {
+            text = g_strdup("Governor nativo (schedutil): ajusta o clock por núcleo em ~1 ms usando toda a faixa da CPU.");
+        } else if (strcmp(gov, "performance") == 0) {
+            text = g_strdup("Governor nativo (performance): mantém a CPU sempre pronta no clock máximo.");
+        } else if (strcmp(gov, "powersave") == 0) {
+            text = g_strdup("Governor nativo (powersave): prioriza economia mantendo o clock no mínimo.");
+        } else {
+            text = g_strdup_printf("Governor nativo (%s): o kernel gerencia os clocks em toda a faixa da CPU.", gov);
+        }
+        gtk_label_set_text(GTK_LABEL(state->governor_help_label), text);
+        g_free(text);
+    }
+}
+
+static void on_governor_selected(GObject *object, GParamSpec *pspec, gpointer user_data) {
+    (void)object;
+    (void)pspec;
+    update_governor_panel_state(user_data);
+}
+
+static void populate_governor_dropdown(AppState *state) {
+    if (state->governor_dropdown == NULL) {
+        return;
+    }
+
+    char raw[CPU_MAX_GOVERNORS][32];
+    size_t raw_count = 0;
+    char error[256] = {0};
+    if (cpu_linux_list_governors(raw, &raw_count, error, sizeof(error)) != 0) {
+        raw_count = 0;
+    }
+
+    state->available_governor_count = 0;
+    const char *priority[] = {"schedutil", "performance"};
+    for (size_t p = 0; p < sizeof(priority) / sizeof(priority[0]); ++p) {
+        for (size_t i = 0; i < raw_count; ++i) {
+            if (strcmp(raw[i], priority[p]) == 0 &&
+                state->available_governor_count < CPU_MAX_GOVERNORS) {
+                snprintf(state->available_governors[state->available_governor_count++],
+                         32,
+                         "%s",
+                         raw[i]);
+            }
+        }
+    }
+    for (size_t i = 0; i < raw_count; ++i) {
+        int already = 0;
+        for (size_t j = 0; j < state->available_governor_count; ++j) {
+            if (strcmp(state->available_governors[j], raw[i]) == 0) {
+                already = 1;
+                break;
+            }
+        }
+        if (!already && state->available_governor_count < CPU_MAX_GOVERNORS) {
+            memcpy(state->available_governors[state->available_governor_count++], raw[i], 32);
+        }
+    }
+
+    GtkStringList *list = gtk_string_list_new(NULL);
+    gtk_string_list_append(list, "Limiares (CPU Switch)");
+    for (size_t i = 0; i < state->available_governor_count; ++i) {
+        gtk_string_list_append(list, state->available_governors[i]);
+    }
+    gtk_drop_down_set_model(GTK_DROP_DOWN(state->governor_dropdown), G_LIST_MODEL(list));
+    g_object_unref(list);
+}
+
 /* Atualiza a sensibilidade dos limiares por núcleo conforme a caixa de ativação. */
 static void update_per_core_controls_sensitivity(AppState *state) {
     gboolean enabled = state->have_frequency_range &&
@@ -205,6 +293,20 @@ static void on_per_core_enable_toggled(GtkCheckButton *button, gpointer user_dat
 
 /* Copia a configuração em memória para os campos visíveis da página de frequência. */
 static void frequency_config_to_widgets(AppState *state) {
+    if (state->governor_dropdown != NULL) {
+        guint target_index = 0;
+        if (strcmp(state->config.governor, CPU_GOVERNOR_THRESHOLDS) != 0) {
+            for (size_t i = 0; i < state->available_governor_count; ++i) {
+                if (strcmp(state->available_governors[i], state->config.governor) == 0) {
+                    target_index = (guint)(i + 1);
+                    break;
+                }
+            }
+        }
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(state->governor_dropdown), target_index);
+        update_governor_panel_state(state);
+    }
+
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->low_threshold_spin),
                               state->config.low_threshold_pct);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->high_threshold_spin),
@@ -251,6 +353,21 @@ static void frequency_config_to_widgets(AppState *state) {
 
 /* Lê os campos da GUI e converte MHz/%/ms para a estrutura usada pelo daemon. */
 static void frequency_widgets_to_config(AppState *state) {
+    if (state->governor_dropdown != NULL) {
+        guint selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(state->governor_dropdown));
+        if (selected == 0 || selected > state->available_governor_count) {
+            snprintf(state->config.governor,
+                     sizeof(state->config.governor),
+                     "%s",
+                     CPU_GOVERNOR_THRESHOLDS);
+        } else {
+            snprintf(state->config.governor,
+                     sizeof(state->config.governor),
+                     "%s",
+                     state->available_governors[selected - 1]);
+        }
+    }
+
     state->config.low_threshold_pct =
         gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->low_threshold_spin));
     state->config.high_threshold_pct =
@@ -275,6 +392,7 @@ static void frequency_widgets_to_config(AppState *state) {
 
 /* Redetecta políticas cpufreq e atualiza faixa, quantidade de políticas e sensibilidade dos controles. */
 static void refresh_hardware_detection(AppState *state, gboolean report_success) {
+    populate_governor_dropdown(state);
     char error[256] = {0};
     state->have_frequency_range =
         cpu_linux_detect_frequency_range(&state->min_khz,
@@ -525,7 +643,13 @@ static void on_frequency_defaults(GtkButton *button, gpointer user_data) {
     (void)button;
     AppState *state = user_data;
 
+    int power_enabled = state->config.power_limit_enabled;
+    uint64_t pl1 = state->config.power_limit_pl1_w;
+    uint64_t pl2 = state->config.power_limit_pl2_w;
     cpu_config_defaults(&state->config);
+    state->config.power_limit_enabled = power_enabled;
+    state->config.power_limit_pl1_w = pl1;
+    state->config.power_limit_pl2_w = pl2;
     if (state->have_frequency_range) {
         state->config.low_frequency_khz = state->min_khz;
         state->config.high_frequency_khz = state->max_khz;
@@ -1139,10 +1263,18 @@ static void apply_theme_css(AppState *state) {
         ".field-label { font-size: 0.98rem; font-weight: 600; color: #e2e8f0; }"
         ".field-help { font-size: 0.88rem; color: #94a3b8; }"
         "checkbutton, checkbutton label { color: #e2e8f0; }"
-        "spinbutton, spinbutton text, entry {"
+        "spinbutton, spinbutton text, entry, dropdown > button {"
         "  background: #101827;"
         "  color: #f8fafc;"
         "  border-color: rgba(148, 163, 184, 0.30);"
+        "}"
+        "dropdown popover contents, dropdown popover listview {"
+        "  background: #101827;"
+        "  color: #f8fafc;"
+        "}"
+        "dropdown popover listview row:selected {"
+        "  background: #1e3a8a;"
+        "  color: #ffffff;"
         "}"
         ".unit-chip {"
         "  background: #23304a;"
@@ -1466,9 +1598,29 @@ static GtkWidget *build_frequency_page(AppState *state) {
     GtkWidget *card =
         section_card("⚙",
                      NULL,
-                     "Histerese e frequências",
-                     "Configure os limites de uso da CPU e os clocks para cada nível de carga.",
+                     "Governor e frequências",
+                     "Selecione o governor do processador ou use o modo Limiares para controlar os clocks.",
                      &content);
+
+    GtkWidget *governor_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_box_append(GTK_BOX(governor_row), styled_label("Governor da CPU", "field-label", 0.0F));
+    state->governor_dropdown = gtk_drop_down_new(NULL, NULL);
+    gtk_widget_set_hexpand(state->governor_dropdown, TRUE);
+    populate_governor_dropdown(state);
+    g_signal_connect(state->governor_dropdown,
+                     "notify::selected",
+                     G_CALLBACK(on_governor_selected),
+                     state);
+    gtk_box_append(GTK_BOX(governor_row), state->governor_dropdown);
+    gtk_box_append(GTK_BOX(content), governor_row);
+
+    state->governor_help_label = styled_label("", "field-help", 0.0F);
+    gtk_label_set_wrap(GTK_LABEL(state->governor_help_label), TRUE);
+    gtk_box_append(GTK_BOX(content), state->governor_help_label);
+
+    state->thresholds_panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_box_append(GTK_BOX(state->thresholds_panel),
+                   gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
     state->frequency_controls = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(state->frequency_controls), 12);
@@ -1525,9 +1677,10 @@ static GtkWidget *build_frequency_page(AppState *state) {
                       100.0,
                       0);
 
-    gtk_box_append(GTK_BOX(content), state->frequency_controls);
+    gtk_box_append(GTK_BOX(state->thresholds_panel), state->frequency_controls);
 
-    gtk_box_append(GTK_BOX(content), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    gtk_box_append(GTK_BOX(state->thresholds_panel),
+                   gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
     state->per_core_enable_check =
         gtk_check_button_new_with_label("Ativar boost por núcleo físico");
@@ -1535,7 +1688,7 @@ static GtkWidget *build_frequency_page(AppState *state) {
                      "toggled",
                      G_CALLBACK(on_per_core_enable_toggled),
                      state);
-    gtk_box_append(GTK_BOX(content), state->per_core_enable_check);
+    gtk_box_append(GTK_BOX(state->thresholds_panel), state->per_core_enable_check);
 
     GtkWidget *per_core_help = styled_label(
         "Enquanto o uso global ficar abaixo do limite superior, núcleos físicos individuais "
@@ -1543,7 +1696,7 @@ static GtkWidget *build_frequency_page(AppState *state) {
         "field-help",
         0.0F);
     gtk_label_set_wrap(GTK_LABEL(per_core_help), TRUE);
-    gtk_box_append(GTK_BOX(content), per_core_help);
+    gtk_box_append(GTK_BOX(state->thresholds_panel), per_core_help);
 
     GtkWidget *per_core_grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(per_core_grid), 12);
@@ -1568,7 +1721,8 @@ static GtkWidget *build_frequency_page(AppState *state) {
                       100.0,
                       1.0,
                       0);
-    gtk_box_append(GTK_BOX(content), per_core_grid);
+    gtk_box_append(GTK_BOX(state->thresholds_panel), per_core_grid);
+    gtk_box_append(GTK_BOX(content), state->thresholds_panel);
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9);
     gtk_widget_add_css_class(actions, "action-row");

@@ -61,6 +61,39 @@ static int write_u64_file(const char *path, uint64_t value) {
     return result;
 }
 
+static int read_first_line_file(const char *path, char *buffer, size_t buffer_size) {
+    if (buffer == NULL || buffer_size == 0) {
+        return -1;
+    }
+    FILE *file = fopen(path, "r");
+    if (file == NULL) {
+        return -1;
+    }
+    int ok = fgets(buffer, (int)buffer_size, file) != NULL;
+    fclose(file);
+    if (!ok) {
+        return -1;
+    }
+    size_t len = strlen(buffer);
+    while (len > 0 && (buffer[len - 1] == '\n' || buffer[len - 1] == '\r' ||
+                       buffer[len - 1] == ' ' || buffer[len - 1] == '\t')) {
+        buffer[--len] = '\0';
+    }
+    return len > 0 ? 0 : -1;
+}
+
+static int write_string_file(const char *path, const char *text) {
+    FILE *file = fopen(path, "w");
+    if (file == NULL) {
+        return -1;
+    }
+    int result = fputs(text, file) >= 0 ? 0 : -1;
+    if (fclose(file) != 0) {
+        result = -1;
+    }
+    return result;
+}
+
 /* cpufreq directories we care about are named policy0, policy1, ... */
 /* Filtra somente diretórios policyN dentro de /sys/devices/system/cpu/cpufreq. */
 static int is_policy_name(const char *name) {
@@ -449,6 +482,209 @@ int cpu_linux_set_all_policy_frequency(uint64_t target_khz,
             snprintf(error,
                      error_size,
                      "Frequência aplicada em %zu de %zu políticas cpufreq.",
+                     succeeded,
+                     attempted);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* cpufreq governors and range restore                                        */
+/* ------------------------------------------------------------------------- */
+
+int cpu_linux_list_governors(char governors[CPU_MAX_GOVERNORS][32],
+                               size_t *count,
+                               char *error,
+                               size_t error_size) {
+    if (governors == NULL || count == NULL) {
+        set_error(error, error_size, "Destino inválido para lista de governors.");
+        return -1;
+    }
+
+    *count = 0;
+    DIR *directory = opendir(CPUFREQ_PATH);
+    if (directory == NULL) {
+        set_error(error, error_size, "Não foi possível acessar as políticas cpufreq.");
+        return -1;
+    }
+
+    char line[512] = {0};
+    int found = 0;
+    struct dirent *entry = NULL;
+    while ((entry = readdir(directory)) != NULL) {
+        if (!is_policy_name(entry->d_name)) {
+            continue;
+        }
+        char path[512];
+        if (build_policy_file_path(path,
+                                   sizeof(path),
+                                   entry->d_name,
+                                   "scaling_available_governors") == 0 &&
+            read_first_line_file(path, line, sizeof(line)) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(directory);
+
+    if (!found) {
+        set_error(error, error_size, "Não foi possível listar os governors disponíveis.");
+        return -1;
+    }
+
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(line, " \t\r\n", &saveptr);
+         tok != NULL && *count < CPU_MAX_GOVERNORS;
+         tok = strtok_r(NULL, " \t\r\n", &saveptr)) {
+        size_t len = strlen(tok);
+        if (len == 0 || len >= 32U) {
+            continue;
+        }
+        int dup = 0;
+        for (size_t i = 0; i < *count; ++i) {
+            if (strcmp(governors[i], tok) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            memcpy(governors[*count], tok, len + 1U);
+            (*count)++;
+        }
+    }
+
+    if (*count == 0) {
+        set_error(error, error_size, "Nenhum governor cpufreq disponível foi encontrado.");
+        return -1;
+    }
+    return 0;
+}
+
+int cpu_linux_read_current_governor(char *governor,
+                                    size_t governor_size,
+                                    char *error,
+                                    size_t error_size) {
+    if (governor == NULL || governor_size == 0) {
+        set_error(error, error_size, "Destino inválido para governor atual.");
+        return -1;
+    }
+
+    DIR *directory = opendir(CPUFREQ_PATH);
+    if (directory == NULL) {
+        set_error(error, error_size, "Não foi possível acessar as políticas cpufreq.");
+        return -1;
+    }
+
+    int found = 0;
+    struct dirent *entry = NULL;
+    while ((entry = readdir(directory)) != NULL) {
+        if (!is_policy_name(entry->d_name)) {
+            continue;
+        }
+        char path[512];
+        if (build_policy_file_path(path, sizeof(path), entry->d_name, "scaling_governor") == 0 &&
+            read_first_line_file(path, governor, governor_size) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(directory);
+
+    if (!found) {
+        set_error(error, error_size, "Não foi possível ler o governor atual.");
+        return -1;
+    }
+    return 0;
+}
+
+int cpu_linux_set_all_governor(const char *governor,
+                               char *error,
+                               size_t error_size) {
+    if (governor == NULL || *governor == '\0') {
+        set_error(error, error_size, "Governor inválido.");
+        return -1;
+    }
+
+    DIR *directory = opendir(CPUFREQ_PATH);
+    if (directory == NULL) {
+        set_error(error, error_size, "Não foi possível acessar as políticas cpufreq.");
+        return -1;
+    }
+
+    size_t attempted = 0;
+    size_t succeeded = 0;
+    struct dirent *entry = NULL;
+    while ((entry = readdir(directory)) != NULL) {
+        if (!is_policy_name(entry->d_name)) {
+            continue;
+        }
+        ++attempted;
+        char path[512];
+        if (build_policy_file_path(path, sizeof(path), entry->d_name, "scaling_governor") == 0 &&
+            write_string_file(path, governor) == 0) {
+            ++succeeded;
+        }
+    }
+    closedir(directory);
+
+    if (attempted == 0 || succeeded != attempted) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Governor '%s' aplicado em %zu de %zu políticas cpufreq.",
+                     governor,
+                     succeeded,
+                     attempted);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int cpu_linux_restore_all_frequency_range(char *error, size_t error_size) {
+    DIR *directory = opendir(CPUFREQ_PATH);
+    if (directory == NULL) {
+        set_error(error, error_size, "Não foi possível acessar as políticas cpufreq.");
+        return -1;
+    }
+
+    size_t attempted = 0;
+    size_t succeeded = 0;
+    struct dirent *entry = NULL;
+    while ((entry = readdir(directory)) != NULL) {
+        if (!is_policy_name(entry->d_name)) {
+            continue;
+        }
+        ++attempted;
+
+        char hw_min_path[512];
+        char hw_max_path[512];
+        char min_path[512];
+        char max_path[512];
+        uint64_t hw_min = 0;
+        uint64_t hw_max = 0;
+
+        if (build_policy_file_path(hw_min_path, sizeof(hw_min_path), entry->d_name, "cpuinfo_min_freq") == 0 &&
+            build_policy_file_path(hw_max_path, sizeof(hw_max_path), entry->d_name, "cpuinfo_max_freq") == 0 &&
+            build_policy_file_path(min_path, sizeof(min_path), entry->d_name, "scaling_min_freq") == 0 &&
+            build_policy_file_path(max_path, sizeof(max_path), entry->d_name, "scaling_max_freq") == 0 &&
+            read_u64_file(hw_min_path, &hw_min) == 0 &&
+            read_u64_file(hw_max_path, &hw_max) == 0 &&
+            hw_min <= hw_max &&
+            write_u64_file(min_path, hw_min) == 0 &&
+            write_u64_file(max_path, hw_max) == 0) {
+            ++succeeded;
+        }
+    }
+    closedir(directory);
+
+    if (attempted == 0 || succeeded != attempted) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Faixa completa restaurada em %zu de %zu políticas cpufreq.",
                      succeeded,
                      attempted);
         }

@@ -44,6 +44,7 @@ int main(void) {
     CpuConfig config;
     cpu_config_defaults(&config);
 
+    assert(strcmp(config.governor, CPU_GOVERNOR_THRESHOLDS) == 0);
     assert(config.low_threshold_pct == 6.0);
     assert(config.high_threshold_pct == 10.0);
     assert(config.low_frequency_khz == 1200000);
@@ -131,6 +132,20 @@ int main(void) {
     assert(loaded.per_core_enabled == 0);
     assert(loaded.per_core_low_threshold_pct == 30.0);
     assert(loaded.per_core_high_threshold_pct == 45.0);
+    assert(strcmp(loaded.governor, CPU_GOVERNOR_THRESHOLDS) == 0);
+
+    /* 7) Seletor de governor nativo: round-trip JSON e validação. */
+    cpu_config_defaults(&config);
+    snprintf(config.governor, sizeof(config.governor), "schedutil");
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) == 0);
+    assert(cpu_config_write(path, &config, error, sizeof(error)) == 0);
+    assert(cpu_config_load(path, &loaded, error, sizeof(error)) == 0);
+    assert(strcmp(loaded.governor, "schedutil") == 0);
+
+    snprintf(config.governor, sizeof(config.governor), "../bad");
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+    config.governor[0] = '\0';
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
 
     /* 6) Boost por núcleo físico: round-trip JSON e validações. */
     cpu_config_defaults(&config);
