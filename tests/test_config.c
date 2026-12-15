@@ -52,6 +52,9 @@ int main(void) {
     assert(config.power_limit_enabled == 0);
     assert(config.power_limit_pl1_w == 0);
     assert(config.power_limit_pl2_w == 0);
+    assert(config.per_core_enabled == 0);
+    assert(config.per_core_low_threshold_pct == 30.0);
+    assert(config.per_core_high_threshold_pct == 45.0);
 
     /* 2) Uma configuração padrão deve passar pela mesma validação da GUI. */
     char error[256] = {0};
@@ -125,6 +128,27 @@ int main(void) {
     assert(cpu_config_load(path, &loaded, error, sizeof(error)) == 0);
     assert(loaded.low_threshold_pct == 15.0);
     assert(loaded.power_limit_enabled == 0);
+    assert(loaded.per_core_enabled == 0);
+    assert(loaded.per_core_low_threshold_pct == 30.0);
+    assert(loaded.per_core_high_threshold_pct == 45.0);
+
+    /* 6) Boost por núcleo físico: round-trip JSON e validações. */
+    cpu_config_defaults(&config);
+    config.per_core_enabled = 1;
+    config.per_core_low_threshold_pct = 25.5;
+    config.per_core_high_threshold_pct = 55.5;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) == 0);
+    assert(cpu_config_write(path, &config, error, sizeof(error)) == 0);
+    assert(cpu_config_load(path, &loaded, error, sizeof(error)) == 0);
+    assert(loaded.per_core_enabled == 1);
+    assert(loaded.per_core_low_threshold_pct == 25.5);
+    assert(loaded.per_core_high_threshold_pct == 55.5);
+
+    config.per_core_low_threshold_pct = 60.0;
+    config.per_core_high_threshold_pct = 50.0;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+    config.per_core_low_threshold_pct = NAN;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
 
     unlink(path);
     puts("config tests: ok");

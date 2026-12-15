@@ -65,6 +65,9 @@ typedef struct {
     GtkWidget *low_frequency_spin;
     GtkWidget *high_frequency_spin;
     GtkWidget *interval_spin;
+    GtkWidget *per_core_enable_check;
+    GtkWidget *per_core_low_threshold_spin;
+    GtkWidget *per_core_high_threshold_spin;
     GtkWidget *frequency_controls;
 
     /* Power limit page */
@@ -187,6 +190,19 @@ static void normalize_config_to_hardware(AppState *state) {
     }
 }
 
+/* Atualiza a sensibilidade dos limiares por núcleo conforme a caixa de ativação. */
+static void update_per_core_controls_sensitivity(AppState *state) {
+    gboolean enabled = state->have_frequency_range &&
+                       gtk_check_button_get_active(GTK_CHECK_BUTTON(state->per_core_enable_check));
+    gtk_widget_set_sensitive(state->per_core_low_threshold_spin, enabled);
+    gtk_widget_set_sensitive(state->per_core_high_threshold_spin, enabled);
+}
+
+static void on_per_core_enable_toggled(GtkCheckButton *button, gpointer user_data) {
+    (void)button;
+    update_per_core_controls_sensitivity(user_data);
+}
+
 /* Copia a configuração em memória para os campos visíveis da página de frequência. */
 static void frequency_config_to_widgets(AppState *state) {
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->low_threshold_spin),
@@ -195,9 +211,16 @@ static void frequency_config_to_widgets(AppState *state) {
                               state->config.high_threshold_pct);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->interval_spin),
                               (double)state->config.interval_ms);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(state->per_core_enable_check),
+                                state->config.per_core_enabled != 0);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->per_core_low_threshold_spin),
+                              state->config.per_core_low_threshold_pct);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->per_core_high_threshold_spin),
+                              state->config.per_core_high_threshold_pct);
 
     if (!state->have_frequency_range) {
         gtk_widget_set_sensitive(state->frequency_controls, FALSE);
+        update_per_core_controls_sensitivity(state);
         gtk_label_set_text(GTK_LABEL(state->range_label), "Indisponível");
         gtk_label_set_text(GTK_LABEL(state->policy_label), "0");
         return;
@@ -212,6 +235,7 @@ static void frequency_config_to_widgets(AppState *state) {
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->high_frequency_spin),
                               (double)state->config.high_frequency_khz / 1000.0);
     gtk_widget_set_sensitive(state->frequency_controls, TRUE);
+    update_per_core_controls_sensitivity(state);
 
     char *minimum = format_frequency(state->min_khz);
     char *maximum = format_frequency(state->max_khz);
@@ -241,6 +265,12 @@ static void frequency_widgets_to_config(AppState *state) {
                    0.5);
     state->config.interval_ms =
         (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->interval_spin)) + 0.5);
+    state->config.per_core_enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->per_core_enable_check)) ? 1 : 0;
+    state->config.per_core_low_threshold_pct =
+        gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->per_core_low_threshold_spin));
+    state->config.per_core_high_threshold_pct =
+        gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->per_core_high_threshold_spin));
 }
 
 /* Redetecta políticas cpufreq e atualiza faixa, quantidade de políticas e sensibilidade dos controles. */
@@ -1496,6 +1526,49 @@ static GtkWidget *build_frequency_page(AppState *state) {
                       0);
 
     gtk_box_append(GTK_BOX(content), state->frequency_controls);
+
+    gtk_box_append(GTK_BOX(content), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+
+    state->per_core_enable_check =
+        gtk_check_button_new_with_label("Ativar boost por núcleo físico");
+    g_signal_connect(state->per_core_enable_check,
+                     "toggled",
+                     G_CALLBACK(on_per_core_enable_toggled),
+                     state);
+    gtk_box_append(GTK_BOX(content), state->per_core_enable_check);
+
+    GtkWidget *per_core_help = styled_label(
+        "Enquanto o uso global ficar abaixo do limite superior, núcleos físicos individuais "
+        "podem subir para o clock alto conforme a própria carga.",
+        "field-help",
+        0.0F);
+    gtk_label_set_wrap(GTK_LABEL(per_core_help), TRUE);
+    gtk_box_append(GTK_BOX(content), per_core_help);
+
+    GtkWidget *per_core_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(per_core_grid), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(per_core_grid), 14);
+    state->per_core_low_threshold_spin =
+        form_spin_row(per_core_grid,
+                      0,
+                      "Baixa carga do núcleo abaixo de",
+                      "Abaixo deste uso individual o núcleo físico volta ao clock baixo.",
+                      "%",
+                      0.0,
+                      99.0,
+                      1.0,
+                      0);
+    state->per_core_high_threshold_spin =
+        form_spin_row(per_core_grid,
+                      1,
+                      "Alta carga do núcleo acima de",
+                      "Acima deste uso individual apenas este núcleo físico sobe ao clock alto.",
+                      "%",
+                      1.0,
+                      100.0,
+                      1.0,
+                      0);
+    gtk_box_append(GTK_BOX(content), per_core_grid);
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9);
     gtk_widget_add_css_class(actions, "action-row");

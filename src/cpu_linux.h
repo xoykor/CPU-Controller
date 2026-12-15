@@ -18,11 +18,57 @@ typedef struct {
     uint64_t total;
 } CpuTimes;
 
+#define CPU_MAX_CPUS 256U
+#define CPU_MAX_GROUP_CPUS 16U
+
+typedef struct {
+    unsigned int cpu_ids[CPU_MAX_GROUP_CPUS];
+    size_t cpu_count;
+    char policy_names[CPU_MAX_GROUP_CPUS][32];
+    size_t policy_count;
+} CpuCoreGroup;
+
+typedef struct {
+    CpuCoreGroup *groups;
+    size_t group_count;
+} CpuCoreTopology;
+
+typedef struct {
+    CpuTimes aggregate;
+    CpuTimes cpus[CPU_MAX_CPUS];
+    unsigned char present[CPU_MAX_CPUS];
+    size_t max_cpu_index;
+} CpuStatSnapshot;
+
 /* Read the aggregate CPU time counters from /proc/stat. */
 int cpu_linux_read_times(CpuTimes *times, char *error, size_t error_size);
 
+/* Read aggregate and per-CPU counters from /proc/stat in a single pass. */
+int cpu_linux_read_stat_snapshot(CpuStatSnapshot *snapshot,
+                                 char *error,
+                                 size_t error_size);
+
 /* Convert two /proc/stat snapshots into a total CPU usage percentage. */
 double cpu_linux_usage_percent(const CpuTimes *previous, const CpuTimes *current);
+
+/* Detect physical core groups (SMT siblings + cpufreq policies). */
+int cpu_linux_detect_core_topology(CpuCoreTopology *topology,
+                                   char *error,
+                                   size_t error_size);
+
+void cpu_linux_free_core_topology(CpuCoreTopology *topology);
+
+/* Return the maximum per-thread usage percentage inside a physical core group. */
+double cpu_linux_core_group_usage_percent(const CpuCoreGroup *group,
+                                          const CpuStatSnapshot *previous,
+                                          const CpuStatSnapshot *current);
+
+/* Apply TARGET_KHZ to all cpufreq policies belonging to GROUP. */
+int cpu_linux_set_group_frequency(const CpuCoreGroup *group,
+                                  uint64_t target_khz,
+                                  uint64_t low_frequency_khz,
+                                  char *error,
+                                  size_t error_size);
 
 /*
  * Detect the frequency interval that is valid for every cpufreq policy.

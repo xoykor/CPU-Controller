@@ -106,6 +106,27 @@ int main(int argc, char **argv) {
             "cpu-clock-switch: controlando %zu política(s) cpufreq\n",
             policy_count);
 
+    CpuCoreTopology topology = {0};
+    if (cpu_linux_detect_core_topology(&topology, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        return 1;
+    }
+
+    int *core_states = calloc(topology.group_count, sizeof(int));
+    if (core_states == NULL) {
+        fprintf(stderr, "cpu-clock-switch: memória insuficiente para estados por núcleo\n");
+        cpu_linux_free_core_topology(&topology);
+        return 1;
+    }
+
+    if (config.per_core_enabled) {
+        fprintf(stdout,
+                "cpu-clock-switch: boost por núcleo ativo (%zu núcleo(s) físico(s), %.1f%% / %.1f%%)\n",
+                topology.group_count,
+                config.per_core_low_threshold_pct,
+                config.per_core_high_threshold_pct);
+    }
+
     if (config.power_limit_enabled) {
         if (cpu_linux_set_power_limits(config.power_limit_pl1_w,
                                        config.power_limit_pl2_w,
@@ -126,9 +147,11 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
 
-    CpuTimes previous;
-    if (cpu_linux_read_times(&previous, error, sizeof(error)) != 0) {
+    CpuStatSnapshot previous;
+    if (cpu_linux_read_stat_snapshot(&previous, error, sizeof(error)) != 0) {
         fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        free(core_states);
+        cpu_linux_free_core_topology(&topology);
         return 1;
     }
 
@@ -169,44 +192,80 @@ int main(int argc, char **argv) {
             }
         }
 
-        CpuTimes current;
-        if (cpu_linux_read_times(&current, error, sizeof(error)) != 0) {
+        CpuStatSnapshot current;
+        if (cpu_linux_read_stat_snapshot(&current, error, sizeof(error)) != 0) {
             fprintf(stderr, "cpu-clock-switch: %s\n", error);
             continue;
         }
 
-        double usage = cpu_linux_usage_percent(&previous, &current);
-        previous = current;
+        double usage = cpu_linux_usage_percent(&previous.aggregate, &current.aggregate);
 
-        /*
-         * Hysteresis is the key behavior of this service:
-         *   usage < low  -> low clock
-         *   usage > high -> high clock
-         *   between them -> preserve the previous state
-         *
-         * The middle band prevents rapid low/high oscillation around one
-         * threshold when CPU load is noisy.
-         */
-        if (usage < config.low_threshold_pct && state != STATE_LOW) {
-            if (cpu_linux_set_all_policy_frequency(config.low_frequency_khz,
-                                                   config.low_frequency_khz,
-                                                   error,
-                                                   sizeof(error)) == 0) {
+        if (usage < config.low_threshold_pct) {
+            if (!config.per_core_enabled && state != STATE_LOW) {
+                if (cpu_linux_set_all_policy_frequency(config.low_frequency_khz,
+                                                       config.low_frequency_khz,
+                                                       error,
+                                                       sizeof(error)) == 0) {
+                    state = STATE_LOW;
+                } else {
+                    fprintf(stderr, "cpu-clock-switch: %s\n", error);
+                }
+            } else if (config.per_core_enabled) {
                 state = STATE_LOW;
-            } else {
-                fprintf(stderr, "cpu-clock-switch: %s\n", error);
             }
-        } else if (usage > config.high_threshold_pct && state != STATE_HIGH) {
-            if (cpu_linux_set_all_policy_frequency(config.high_frequency_khz,
-                                                   config.low_frequency_khz,
-                                                   error,
-                                                   sizeof(error)) == 0) {
+        } else if (usage > config.high_threshold_pct) {
+            if (!config.per_core_enabled && state != STATE_HIGH) {
+                if (cpu_linux_set_all_policy_frequency(config.high_frequency_khz,
+                                                       config.low_frequency_khz,
+                                                       error,
+                                                       sizeof(error)) == 0) {
+                    state = STATE_HIGH;
+                } else {
+                    fprintf(stderr, "cpu-clock-switch: %s\n", error);
+                }
+            } else if (config.per_core_enabled) {
                 state = STATE_HIGH;
-            } else {
-                fprintf(stderr, "cpu-clock-switch: %s\n", error);
             }
         }
+
+        if (config.per_core_enabled) {
+            for (size_t i = 0; i < topology.group_count; ++i) {
+                int desired = core_states[i];
+                if (state == STATE_HIGH) {
+                    desired = STATE_HIGH;
+                } else {
+                    double core_usage = cpu_linux_core_group_usage_percent(&topology.groups[i],
+                                                                           &previous,
+                                                                           &current);
+                    if (core_usage > config.per_core_high_threshold_pct) {
+                        desired = STATE_HIGH;
+                    } else if (core_usage < config.per_core_low_threshold_pct) {
+                        desired = STATE_LOW;
+                    } else if (desired == STATE_UNKNOWN && state == STATE_LOW) {
+                        desired = STATE_LOW;
+                    }
+                }
+
+                if (desired != STATE_UNKNOWN && desired != core_states[i]) {
+                    uint64_t target = (desired == STATE_HIGH) ? config.high_frequency_khz
+                                                              : config.low_frequency_khz;
+                    if (cpu_linux_set_group_frequency(&topology.groups[i],
+                                                      target,
+                                                      config.low_frequency_khz,
+                                                      error,
+                                                      sizeof(error)) == 0) {
+                        core_states[i] = desired;
+                    } else {
+                        fprintf(stderr, "cpu-clock-switch: %s\n", error);
+                    }
+                }
+            }
+        }
+
+        previous = current;
     }
 
+    free(core_states);
+    cpu_linux_free_core_topology(&topology);
     return 0;
 }

@@ -94,6 +94,48 @@ static int build_policy_file_path(char *buffer,
 /* CPU usage                                                                  */
 /* ------------------------------------------------------------------------- */
 
+/* Faz o parsing de uma linha cpu ou cpuN de /proc/stat em CpuTimes. */
+static int parse_proc_stat_line(const char *line, CpuTimes *times) {
+    const char *cursor = line;
+    if (strncmp(cursor, "cpu", 3) != 0) {
+        return -1;
+    }
+    cursor += 3;
+    while (*cursor >= '0' && *cursor <= '9') {
+        ++cursor;
+    }
+    if (*cursor != ' ' && *cursor != '\t') {
+        return -1;
+    }
+
+    unsigned long long user = 0;
+    unsigned long long nice = 0;
+    unsigned long long system = 0;
+    unsigned long long idle = 0;
+    unsigned long long iowait = 0;
+    unsigned long long irq = 0;
+    unsigned long long softirq = 0;
+    unsigned long long steal = 0;
+
+    int count = sscanf(cursor,
+                       " %llu %llu %llu %llu %llu %llu %llu %llu",
+                       &user,
+                       &nice,
+                       &system,
+                       &idle,
+                       &iowait,
+                       &irq,
+                       &softirq,
+                       &steal);
+    if (count < 4) {
+        return -1;
+    }
+
+    times->idle = idle + (count >= 5 ? iowait : 0);
+    times->total = user + nice + system + idle + iowait + irq + softirq + steal;
+    return 0;
+}
+
 /* Lê a primeira linha de /proc/stat e soma os contadores necessários para calcular uso total. */
 int cpu_linux_read_times(CpuTimes *times, char *error, size_t error_size) {
     if (times == NULL) {
@@ -117,32 +159,63 @@ int cpu_linux_read_times(CpuTimes *times, char *error, size_t error_size) {
     }
     fclose(file);
 
-    unsigned long long user = 0;
-    unsigned long long nice = 0;
-    unsigned long long system = 0;
-    unsigned long long idle = 0;
-    unsigned long long iowait = 0;
-    unsigned long long irq = 0;
-    unsigned long long softirq = 0;
-    unsigned long long steal = 0;
-
-    int count = sscanf(line,
-                       "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
-                       &user,
-                       &nice,
-                       &system,
-                       &idle,
-                       &iowait,
-                       &irq,
-                       &softirq,
-                       &steal);
-    if (count < 4) {
+    if (parse_proc_stat_line(line, times) != 0) {
         set_error(error, error_size, "Formato inesperado em /proc/stat.");
         return -1;
     }
+    return 0;
+}
 
-    times->idle = idle + (count >= 5 ? iowait : 0);
-    times->total = user + nice + system + idle + iowait + irq + softirq + steal;
+/* Lê em uma única passagem os contadores globais e por CPU lógico de /proc/stat. */
+int cpu_linux_read_stat_snapshot(CpuStatSnapshot *snapshot,
+                                 char *error,
+                                 size_t error_size) {
+    if (snapshot == NULL) {
+        set_error(error, error_size, "Destino inválido para leitura de uso da CPU.");
+        return -1;
+    }
+
+    memset(snapshot, 0, sizeof(*snapshot));
+
+    FILE *file = fopen("/proc/stat", "r");
+    if (file == NULL) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error, error_size, "Não foi possível abrir /proc/stat: %s", strerror(errno));
+        }
+        return -1;
+    }
+
+    char line[1024];
+    int have_aggregate = 0;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (strncmp(line, "cpu ", 4) == 0 || strncmp(line, "cpu\t", 4) == 0) {
+            if (parse_proc_stat_line(line, &snapshot->aggregate) != 0) {
+                fclose(file);
+                set_error(error, error_size, "Formato inesperado na linha global de /proc/stat.");
+                return -1;
+            }
+            have_aggregate = 1;
+        } else if (strncmp(line, "cpu", 3) == 0 && line[3] >= '0' && line[3] <= '9') {
+            char *end = NULL;
+            unsigned long cpu_id = strtoul(line + 3, &end, 10);
+            if (end != line + 3 && cpu_id < CPU_MAX_CPUS) {
+                CpuTimes times;
+                if (parse_proc_stat_line(line, &times) == 0) {
+                    snapshot->cpus[cpu_id] = times;
+                    snapshot->present[cpu_id] = 1;
+                    if ((size_t)cpu_id > snapshot->max_cpu_index) {
+                        snapshot->max_cpu_index = (size_t)cpu_id;
+                    }
+                }
+            }
+        }
+    }
+    fclose(file);
+
+    if (!have_aggregate) {
+        set_error(error, error_size, "Linha global ausente em /proc/stat.");
+        return -1;
+    }
     return 0;
 }
 
@@ -378,6 +451,273 @@ int cpu_linux_set_all_policy_frequency(uint64_t target_khz,
                      "Frequência aplicada em %zu de %zu políticas cpufreq.",
                      succeeded,
                      attempted);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Per-core topology and group control                                        */
+/* ------------------------------------------------------------------------- */
+
+/* Faz parsing de listas sysfs como "0,10" ou "0-3,8-9" para um array de CPUs. */
+static size_t parse_cpu_list_file(const char *path,
+                                  unsigned int *out_ids,
+                                  size_t max_ids) {
+    FILE *file = fopen(path, "r");
+    if (file == NULL) {
+        return 0;
+    }
+
+    char buf[512] = {0};
+    if (fgets(buf, sizeof(buf), file) == NULL) {
+        fclose(file);
+        return 0;
+    }
+    fclose(file);
+
+    size_t count = 0;
+    const char *cursor = buf;
+    while (*cursor != '\0' && count < max_ids) {
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == ',' || *cursor == '\n' ||
+               *cursor == '\r') {
+            ++cursor;
+        }
+        if (*cursor == '\0') {
+            break;
+        }
+        char *end = NULL;
+        unsigned long start = strtoul(cursor, &end, 10);
+        if (end == cursor) {
+            break;
+        }
+        unsigned long finish = start;
+        if (*end == '-') {
+            cursor = end + 1;
+            finish = strtoul(cursor, &end, 10);
+            if (end == cursor || finish < start) {
+                break;
+            }
+        }
+        for (unsigned long id = start; id <= finish && count < max_ids; ++id) {
+            if (id < CPU_MAX_CPUS) {
+                out_ids[count++] = (unsigned int)id;
+            }
+        }
+        cursor = end;
+    }
+    return count;
+}
+
+static void group_add_cpu(CpuCoreGroup *group, unsigned int cpu_id) {
+    for (size_t i = 0; i < group->cpu_count; ++i) {
+        if (group->cpu_ids[i] == cpu_id) {
+            return;
+        }
+    }
+    if (group->cpu_count < CPU_MAX_GROUP_CPUS) {
+        group->cpu_ids[group->cpu_count++] = cpu_id;
+    }
+}
+
+static void group_add_policy(CpuCoreGroup *group, const char *policy_name) {
+    if (policy_name == NULL || policy_name[0] == '\0') {
+        return;
+    }
+    for (size_t i = 0; i < group->policy_count; ++i) {
+        if (strcmp(group->policy_names[i], policy_name) == 0) {
+            return;
+        }
+    }
+    if (group->policy_count < CPU_MAX_GROUP_CPUS) {
+        snprintf(group->policy_names[group->policy_count],
+                 sizeof(group->policy_names[group->policy_count]),
+                 "%s",
+                 policy_name);
+        group->policy_count++;
+    }
+}
+
+int cpu_linux_detect_core_topology(CpuCoreTopology *topology,
+                                   char *error,
+                                   size_t error_size) {
+    if (topology == NULL) {
+        set_error(error, error_size, "Destino inválido para topologia de núcleos.");
+        return -1;
+    }
+
+    memset(topology, 0, sizeof(*topology));
+
+    DIR *directory = opendir(CPUFREQ_PATH);
+    if (directory == NULL) {
+        set_error(error, error_size, "Não foi possível acessar as políticas cpufreq.");
+        return -1;
+    }
+
+    char cpu_policy[CPU_MAX_CPUS][32];
+    unsigned char cpu_has_policy[CPU_MAX_CPUS];
+    memset(cpu_policy, 0, sizeof(cpu_policy));
+    memset(cpu_has_policy, 0, sizeof(cpu_has_policy));
+
+    struct dirent *entry = NULL;
+    while ((entry = readdir(directory)) != NULL) {
+        if (!is_policy_name(entry->d_name)) {
+            continue;
+        }
+
+        char list_path[512];
+        unsigned int ids[CPU_MAX_GROUP_CPUS];
+        size_t id_count = 0;
+        if (build_policy_file_path(list_path, sizeof(list_path), entry->d_name, "related_cpus") == 0) {
+            id_count = parse_cpu_list_file(list_path, ids, CPU_MAX_GROUP_CPUS);
+        }
+        if (id_count == 0 &&
+            build_policy_file_path(list_path, sizeof(list_path), entry->d_name, "affected_cpus") == 0) {
+            id_count = parse_cpu_list_file(list_path, ids, CPU_MAX_GROUP_CPUS);
+        }
+        if (id_count == 0) {
+            unsigned long fallback_id = strtoul(entry->d_name + 6, NULL, 10);
+            if (fallback_id < CPU_MAX_CPUS) {
+                ids[0] = (unsigned int)fallback_id;
+                id_count = 1;
+            }
+        }
+
+        for (size_t i = 0; i < id_count; ++i) {
+            unsigned int id = ids[i];
+            size_t name_len = strlen(entry->d_name);
+            if (id < CPU_MAX_CPUS && name_len < sizeof(cpu_policy[id])) {
+                memcpy(cpu_policy[id], entry->d_name, name_len + 1U);
+                cpu_has_policy[id] = 1;
+            }
+        }
+    }
+    closedir(directory);
+
+    CpuCoreGroup *groups = calloc(CPU_MAX_CPUS, sizeof(CpuCoreGroup));
+    if (groups == NULL) {
+        set_error(error, error_size, "Memória insuficiente para mapear topologia.");
+        return -1;
+    }
+
+    unsigned char assigned[CPU_MAX_CPUS];
+    memset(assigned, 0, sizeof(assigned));
+    size_t group_count = 0;
+
+    for (unsigned int cpu_id = 0; cpu_id < CPU_MAX_CPUS; ++cpu_id) {
+        if (!cpu_has_policy[cpu_id] || assigned[cpu_id]) {
+            continue;
+        }
+
+        CpuCoreGroup *group = &groups[group_count];
+        group_add_cpu(group, cpu_id);
+        assigned[cpu_id] = 1;
+
+        char siblings_path[512];
+        snprintf(siblings_path,
+                 sizeof(siblings_path),
+                 "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list",
+                 cpu_id);
+        unsigned int siblings[CPU_MAX_GROUP_CPUS];
+        size_t sibling_count = parse_cpu_list_file(siblings_path, siblings, CPU_MAX_GROUP_CPUS);
+        for (size_t i = 0; i < sibling_count; ++i) {
+            unsigned int sib = siblings[i];
+            if (sib < CPU_MAX_CPUS && cpu_has_policy[sib]) {
+                group_add_cpu(group, sib);
+                assigned[sib] = 1;
+            }
+        }
+
+        /* Garante que todos os CPUs de uma mesma política fiquem no mesmo grupo. */
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (size_t i = 0; i < group->cpu_count; ++i) {
+                const char *pol = cpu_policy[group->cpu_ids[i]];
+                group_add_policy(group, pol);
+                for (unsigned int other = 0; other < CPU_MAX_CPUS; ++other) {
+                    if (cpu_has_policy[other] && !assigned[other] &&
+                        strcmp(cpu_policy[other], pol) == 0) {
+                        group_add_cpu(group, other);
+                        assigned[other] = 1;
+                        changed = 1;
+                    }
+                }
+            }
+        }
+
+        if (group->policy_count > 0) {
+            group_count++;
+        }
+    }
+
+    if (group_count == 0) {
+        free(groups);
+        set_error(error, error_size, "Nenhum núcleo físico com cpufreq foi encontrado.");
+        return -1;
+    }
+
+    CpuCoreGroup *shrunk = realloc(groups, group_count * sizeof(CpuCoreGroup));
+    topology->groups = shrunk != NULL ? shrunk : groups;
+    topology->group_count = group_count;
+    return 0;
+}
+
+void cpu_linux_free_core_topology(CpuCoreTopology *topology) {
+    if (topology == NULL) {
+        return;
+    }
+    free(topology->groups);
+    topology->groups = NULL;
+    topology->group_count = 0;
+}
+
+double cpu_linux_core_group_usage_percent(const CpuCoreGroup *group,
+                                          const CpuStatSnapshot *previous,
+                                          const CpuStatSnapshot *current) {
+    if (group == NULL || previous == NULL || current == NULL) {
+        return 0.0;
+    }
+
+    double max_usage = 0.0;
+    for (size_t i = 0; i < group->cpu_count; ++i) {
+        unsigned int id = group->cpu_ids[i];
+        if (id >= CPU_MAX_CPUS || !previous->present[id] || !current->present[id]) {
+            continue;
+        }
+        double usage = cpu_linux_usage_percent(&previous->cpus[id], &current->cpus[id]);
+        if (usage > max_usage) {
+            max_usage = usage;
+        }
+    }
+    return max_usage;
+}
+
+int cpu_linux_set_group_frequency(const CpuCoreGroup *group,
+                                  uint64_t target_khz,
+                                  uint64_t low_frequency_khz,
+                                  char *error,
+                                  size_t error_size) {
+    if (group == NULL || group->policy_count == 0) {
+        set_error(error, error_size, "Grupo de núcleos inválido.");
+        return -1;
+    }
+
+    size_t succeeded = 0;
+    for (size_t i = 0; i < group->policy_count; ++i) {
+        if (set_one_policy_frequency(group->policy_names[i], target_khz, low_frequency_khz) == 0) {
+            ++succeeded;
+        }
+    }
+
+    if (succeeded != group->policy_count) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Frequência aplicada em %zu de %zu políticas do núcleo.",
+                     succeeded,
+                     group->policy_count);
         }
         return -1;
     }

@@ -30,6 +30,9 @@ typedef struct {
     int power_limit_enabled;
     uint64_t power_limit_pl1_w;
     uint64_t power_limit_pl2_w;
+    int per_core_enabled;
+    double per_core_low_threshold_pct;
+    double per_core_high_threshold_pct;
 } CpuConfig;
 
 /* Fill a configuration structure with safe, conservative defaults. */

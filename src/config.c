@@ -199,6 +199,9 @@ void cpu_config_defaults(CpuConfig *config) {
     config->power_limit_enabled = 0;
     config->power_limit_pl1_w = 0;
     config->power_limit_pl2_w = 0;
+    config->per_core_enabled = 0;
+    config->per_core_low_threshold_pct = 30.0;
+    config->per_core_high_threshold_pct = 45.0;
 }
 
 /* Carrega apenas as chaves conhecidas; campos ausentes continuam com seus valores padrão. */
@@ -231,6 +234,13 @@ int cpu_config_load(const char *path,
     invalid |= parse_bool_field(json, "power_limit_enabled", &config->power_limit_enabled) < 0;
     invalid |= parse_u64_field(json, "power_limit_pl1_w", &config->power_limit_pl1_w) < 0;
     invalid |= parse_u64_field(json, "power_limit_pl2_w", &config->power_limit_pl2_w) < 0;
+    invalid |= parse_bool_field(json, "per_core_enabled", &config->per_core_enabled) < 0;
+    invalid |= parse_double_field(json,
+                                  "per_core_low_threshold_pct",
+                                  &config->per_core_low_threshold_pct) < 0;
+    invalid |= parse_double_field(json,
+                                  "per_core_high_threshold_pct",
+                                  &config->per_core_high_threshold_pct) < 0;
 
     free(json);
 
@@ -264,6 +274,8 @@ int cpu_config_write(const char *path,
      */
     char low_threshold[64];
     char high_threshold[64];
+    char per_core_low_threshold[64];
+    char per_core_high_threshold[64];
     if (numeric_ascii_format_double(low_threshold,
                                     sizeof(low_threshold),
                                     1,
@@ -271,7 +283,15 @@ int cpu_config_write(const char *path,
         numeric_ascii_format_double(high_threshold,
                                     sizeof(high_threshold),
                                     1,
-                                    config->high_threshold_pct) < 0) {
+                                    config->high_threshold_pct) < 0 ||
+        numeric_ascii_format_double(per_core_low_threshold,
+                                    sizeof(per_core_low_threshold),
+                                    1,
+                                    config->per_core_low_threshold_pct) < 0 ||
+        numeric_ascii_format_double(per_core_high_threshold,
+                                    sizeof(per_core_high_threshold),
+                                    1,
+                                    config->per_core_high_threshold_pct) < 0) {
         fclose(file);
         set_error(error, error_size, "Falha ao formatar valores numéricos da configuração.");
         return -1;
@@ -286,7 +306,10 @@ int cpu_config_write(const char *path,
                           "  \"interval_ms\": %llu,\n"
                           "  \"power_limit_enabled\": %s,\n"
                           "  \"power_limit_pl1_w\": %llu,\n"
-                          "  \"power_limit_pl2_w\": %llu\n"
+                          "  \"power_limit_pl2_w\": %llu,\n"
+                          "  \"per_core_enabled\": %s,\n"
+                          "  \"per_core_low_threshold_pct\": %s,\n"
+                          "  \"per_core_high_threshold_pct\": %s\n"
                           "}\n",
                           low_threshold,
                           high_threshold,
@@ -295,7 +318,10 @@ int cpu_config_write(const char *path,
                           (unsigned long long)config->interval_ms,
                           config->power_limit_enabled ? "true" : "false",
                           (unsigned long long)config->power_limit_pl1_w,
-                          (unsigned long long)config->power_limit_pl2_w);
+                          (unsigned long long)config->power_limit_pl2_w,
+                          config->per_core_enabled ? "true" : "false",
+                          per_core_low_threshold,
+                          per_core_high_threshold);
 
     if (written < 0 || fclose(file) != 0) {
         set_error(error, error_size, "Falha ao finalizar o arquivo de configuração.");
@@ -377,6 +403,31 @@ int cpu_config_validate(const CpuConfig *config,
             set_error(error,
                       error_size,
                       "A potência de pico (PL2) precisa ser maior ou igual à contínua (PL1).");
+            return -1;
+        }
+    }
+
+    if (config->per_core_enabled) {
+        if (!isfinite(config->per_core_low_threshold_pct) ||
+            config->per_core_low_threshold_pct < 0.0 ||
+            config->per_core_low_threshold_pct >= 100.0) {
+            set_error(error,
+                      error_size,
+                      "O limite inferior por núcleo deve estar entre 0 e 99%.");
+            return -1;
+        }
+        if (!isfinite(config->per_core_high_threshold_pct) ||
+            config->per_core_high_threshold_pct <= 0.0 ||
+            config->per_core_high_threshold_pct > 100.0) {
+            set_error(error,
+                      error_size,
+                      "O limite superior por núcleo deve estar entre 1 e 100%.");
+            return -1;
+        }
+        if (config->per_core_low_threshold_pct >= config->per_core_high_threshold_pct) {
+            set_error(error,
+                      error_size,
+                      "O limite inferior por núcleo precisa ser menor que o superior.");
             return -1;
         }
     }
