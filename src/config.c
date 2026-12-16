@@ -253,6 +253,8 @@ void cpu_config_defaults(CpuConfig *config) {
     config->per_core_enabled = 0;
     config->per_core_low_threshold_pct = 30.0;
     config->per_core_high_threshold_pct = 45.0;
+    config->game_affinity_enabled = 0;
+    config->game_reserved_cores = 2;
 }
 
 /* Carrega apenas as chaves conhecidas; campos ausentes continuam com seus valores padrão. */
@@ -296,6 +298,12 @@ int cpu_config_load(const char *path,
     invalid |= parse_double_field(json,
                                   "per_core_high_threshold_pct",
                                   &config->per_core_high_threshold_pct) < 0;
+    invalid |= parse_bool_field(json,
+                                "game_affinity_enabled",
+                                &config->game_affinity_enabled) < 0;
+    invalid |= parse_u64_field(json,
+                               "game_reserved_cores",
+                               &config->game_reserved_cores) < 0;
 
     free(json);
 
@@ -365,7 +373,9 @@ int cpu_config_write(const char *path,
                           "  \"power_limit_pl2_w\": %llu,\n"
                           "  \"per_core_enabled\": %s,\n"
                           "  \"per_core_low_threshold_pct\": %s,\n"
-                          "  \"per_core_high_threshold_pct\": %s\n"
+                          "  \"per_core_high_threshold_pct\": %s,\n"
+                          "  \"game_affinity_enabled\": %s,\n"
+                          "  \"game_reserved_cores\": %llu\n"
                           "}\n",
                           config->governor[0] != '\0' ? config->governor : CPU_GOVERNOR_THRESHOLDS,
                           low_threshold,
@@ -378,7 +388,9 @@ int cpu_config_write(const char *path,
                           (unsigned long long)config->power_limit_pl2_w,
                           config->per_core_enabled ? "true" : "false",
                           per_core_low_threshold,
-                          per_core_high_threshold);
+                          per_core_high_threshold,
+                          config->game_affinity_enabled ? "true" : "false",
+                          (unsigned long long)config->game_reserved_cores);
 
     if (written < 0 || fclose(file) != 0) {
         set_error(error, error_size, "Falha ao finalizar o arquivo de configuração.");
@@ -492,6 +504,15 @@ int cpu_config_validate(const CpuConfig *config,
             set_error(error,
                       error_size,
                       "A potência de pico (PL2) precisa ser maior ou igual à contínua (PL1).");
+            return -1;
+        }
+    }
+
+    if (config->game_affinity_enabled) {
+        if (config->game_reserved_cores < 1 || config->game_reserved_cores > 16) {
+            set_error(error,
+                      error_size,
+                      "A quantidade de núcleos reservados para o sistema deve ficar entre 1 e 16.");
             return -1;
         }
     }

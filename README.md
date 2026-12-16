@@ -25,6 +25,7 @@ A interface gráfica roda como usuário comum; operações privilegiadas são el
 - Seletor de **governor da CPU** (`Limiares (CPU Switch)` ou governors nativos do kernel como `schedutil` e `performance`).
 - Alterna entre clock de baixa e alta carga com histerese configurável.
 - **Boost opcional por núcleo físico**: eleva núcleos físicos individuais (agrupando irmãos SMT/Hyper-Threading) quando sua carga própria ultrapassa o limiar configurado, mantendo a regra global acima do limite superior.
+- **Afinidade automática de jogos**: detecta jogos ativos (via DRM `fdinfo` / Wine / Proton / Steam) e fixa automaticamente suas threads nos núcleos físicos dedicados, reservando núcleos para o sistema e respeitando `taskset` manual.
 - **Limite de potência (PL1 / PL2 em Watts)** via Linux RAPL (`/sys/class/powercap`), aplicado pelo daemon na inicialização e reaplicado após suspensão.
 - Mantém compatibilidade com `/etc/cpu-clock-switch.json` das versões anteriores.
 - Painel de undervolt Intel com CPU, GPU, CPU Cache, System Agent e Analog I/O.

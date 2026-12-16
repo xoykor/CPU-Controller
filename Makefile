@@ -29,7 +29,7 @@ TEST_UNDERVOLT := $(BUILD_DIR)/test-undervolt
 
 COMMON_NUMERIC_SOURCE := src/numeric_ascii.c
 GUI_SOURCES := src/main.c src/config.c src/cpu_linux.c src/command.c src/undervolt.c $(COMMON_NUMERIC_SOURCE)
-DAEMON_SOURCES := src/daemon.c src/config.c src/cpu_linux.c $(COMMON_NUMERIC_SOURCE)
+DAEMON_SOURCES := src/daemon.c src/config.c src/cpu_linux.c src/game_affinity.c $(COMMON_NUMERIC_SOURCE)
 
 .PHONY: all clean test install uninstall enable check-gtk
 
@@ -45,7 +45,7 @@ $(BUILD_DIR):
 $(GUI): $(GUI_SOURCES) src/config.h src/cpu_linux.h src/command.h src/undervolt.h src/numeric_ascii.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(GTK_CFLAGS) $(GUI_SOURCES) -o $@ $(GTK_LIBS) -lm
 
-$(DAEMON): $(DAEMON_SOURCES) src/config.h src/cpu_linux.h src/numeric_ascii.h | $(BUILD_DIR)
+$(DAEMON): $(DAEMON_SOURCES) src/config.h src/cpu_linux.h src/game_affinity.h src/numeric_ascii.h | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DAEMON_SOURCES) -o $@ -lm
 
 $(TEST_CONFIG): tests/test_config.c src/config.c src/config.h src/numeric_ascii.c src/numeric_ascii.h | $(BUILD_DIR)

@@ -36,6 +36,8 @@ typedef struct {
     int per_core_enabled;
     double per_core_low_threshold_pct;
     double per_core_high_threshold_pct;
+    int game_affinity_enabled;
+    uint64_t game_reserved_cores;
 } CpuConfig;
 
 /* Fill a configuration structure with safe, conservative defaults. */

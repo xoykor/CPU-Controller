@@ -10,6 +10,7 @@
 
 #include "config.h"
 #include "cpu_linux.h"
+#include "game_affinity.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -110,12 +111,12 @@ int main(int argc, char **argv) {
     CpuCoreTopology topology = {0};
     int *core_states = NULL;
 
-    if (use_thresholds) {
-        if (cpu_linux_detect_core_topology(&topology, error, sizeof(error)) != 0) {
-            fprintf(stderr, "cpu-clock-switch: %s\n", error);
-            return 1;
-        }
+    if (cpu_linux_detect_core_topology(&topology, error, sizeof(error)) != 0) {
+        fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        return 1;
+    }
 
+    if (use_thresholds) {
         core_states = calloc(topology.group_count, sizeof(int));
         if (core_states == NULL) {
             fprintf(stderr, "cpu-clock-switch: memória insuficiente para estados por núcleo\n");
@@ -140,6 +141,18 @@ int main(int argc, char **argv) {
                     config.governor);
         } else {
             fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        }
+    }
+
+    GameAffinityMonitor game_monitor = {0};
+    if (config.game_affinity_enabled) {
+        char summary[256] = {0};
+        if (game_affinity_init(&game_monitor,
+                               &topology,
+                               config.game_reserved_cores,
+                               summary,
+                               sizeof(summary)) == 0) {
+            fprintf(stdout, "cpu-clock-switch: afinidade de jogos: %s\n", summary);
         }
     }
 
@@ -178,6 +191,7 @@ int main(int argc, char **argv) {
     } state = STATE_UNKNOWN;
 
     uint64_t power_check_ms = 0;
+    uint64_t game_check_ms = 0;
     uint64_t loop_ms = use_thresholds ? config.interval_ms : 1000U;
 
     while (running) {
@@ -187,6 +201,11 @@ int main(int argc, char **argv) {
         }
 
         power_check_ms += loop_ms;
+        game_check_ms += loop_ms;
+        if (game_monitor.active && game_check_ms >= 2000U) {
+            game_affinity_tick(&game_monitor, game_check_ms);
+            game_check_ms = 0;
+        }
         if (config.power_limit_enabled && power_check_ms >= 5000U) {
             power_check_ms = 0;
             CpuPowerLimits limits;

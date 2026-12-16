@@ -71,6 +71,8 @@ typedef struct {
     GtkWidget *per_core_enable_check;
     GtkWidget *per_core_low_threshold_spin;
     GtkWidget *per_core_high_threshold_spin;
+    GtkWidget *game_affinity_enable_check;
+    GtkWidget *game_reserved_cores_spin;
     GtkWidget *frequency_controls;
     char available_governors[CPU_MAX_GOVERNORS][32];
     size_t available_governor_count;
@@ -291,6 +293,17 @@ static void on_per_core_enable_toggled(GtkCheckButton *button, gpointer user_dat
     update_per_core_controls_sensitivity(user_data);
 }
 
+static void update_game_affinity_sensitivity(AppState *state) {
+    gboolean enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->game_affinity_enable_check));
+    gtk_widget_set_sensitive(state->game_reserved_cores_spin, enabled);
+}
+
+static void on_game_affinity_toggled(GtkCheckButton *button, gpointer user_data) {
+    (void)button;
+    update_game_affinity_sensitivity(user_data);
+}
+
 /* Copia a configuração em memória para os campos visíveis da página de frequência. */
 static void frequency_config_to_widgets(AppState *state) {
     if (state->governor_dropdown != NULL) {
@@ -319,6 +332,13 @@ static void frequency_config_to_widgets(AppState *state) {
                               state->config.per_core_low_threshold_pct);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->per_core_high_threshold_spin),
                               state->config.per_core_high_threshold_pct);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(state->game_affinity_enable_check),
+                                state->config.game_affinity_enabled != 0);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->game_reserved_cores_spin),
+                              (double)(state->config.game_reserved_cores >= 1
+                                           ? state->config.game_reserved_cores
+                                           : 2));
+    update_game_affinity_sensitivity(state);
 
     if (!state->have_frequency_range) {
         gtk_widget_set_sensitive(state->frequency_controls, FALSE);
@@ -388,6 +408,10 @@ static void frequency_widgets_to_config(AppState *state) {
         gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->per_core_low_threshold_spin));
     state->config.per_core_high_threshold_pct =
         gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->per_core_high_threshold_spin));
+    state->config.game_affinity_enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->game_affinity_enable_check)) ? 1 : 0;
+    state->config.game_reserved_cores =
+        (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->game_reserved_cores_spin)) + 0.5);
 }
 
 /* Redetecta políticas cpufreq e atualiza faixa, quantidade de políticas e sensibilidade dos controles. */
@@ -1723,6 +1747,31 @@ static GtkWidget *build_frequency_page(AppState *state) {
                       0);
     gtk_box_append(GTK_BOX(state->thresholds_panel), per_core_grid);
     gtk_box_append(GTK_BOX(content), state->thresholds_panel);
+
+    gtk_box_append(GTK_BOX(content), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+
+    state->game_affinity_enable_check =
+        gtk_check_button_new_with_label("Fixar afinidade de jogos automaticamente");
+    g_signal_connect(state->game_affinity_enable_check,
+                     "toggled",
+                     G_CALLBACK(on_game_affinity_toggled),
+                     state);
+    gtk_box_append(GTK_BOX(content), state->game_affinity_enable_check);
+
+    GtkWidget *game_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(game_grid), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(game_grid), 14);
+    state->game_reserved_cores_spin =
+        form_spin_row(game_grid,
+                      0,
+                      "Núcleos físicos reservados para o sistema",
+                      "Jogos ativos recebem os demais núcleos físicos com HT (respeita taskset manual).",
+                      "núcleos",
+                      1.0,
+                      16.0,
+                      1.0,
+                      0);
+    gtk_box_append(GTK_BOX(content), game_grid);
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9);
     gtk_widget_add_css_class(actions, "action-row");

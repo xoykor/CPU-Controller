@@ -56,6 +56,8 @@ int main(void) {
     assert(config.per_core_enabled == 0);
     assert(config.per_core_low_threshold_pct == 30.0);
     assert(config.per_core_high_threshold_pct == 45.0);
+    assert(config.game_affinity_enabled == 0);
+    assert(config.game_reserved_cores == 2);
 
     /* 2) Uma configuração padrão deve passar pela mesma validação da GUI. */
     char error[256] = {0};
@@ -145,6 +147,19 @@ int main(void) {
     snprintf(config.governor, sizeof(config.governor), "../bad");
     assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
     config.governor[0] = '\0';
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+
+    /* 8) Afinidade automática de jogos: round-trip JSON e validação. */
+    cpu_config_defaults(&config);
+    config.game_affinity_enabled = 1;
+    config.game_reserved_cores = 2;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) == 0);
+    assert(cpu_config_write(path, &config, error, sizeof(error)) == 0);
+    assert(cpu_config_load(path, &loaded, error, sizeof(error)) == 0);
+    assert(loaded.game_affinity_enabled == 1);
+    assert(loaded.game_reserved_cores == 2);
+
+    config.game_reserved_cores = 0;
     assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
 
     /* 6) Boost por núcleo físico: round-trip JSON e validações. */
