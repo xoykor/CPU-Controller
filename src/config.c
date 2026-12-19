@@ -200,7 +200,7 @@ static int parse_string_field(const char *json,
     ++position;
 
     const char *end = strchr(position, '"');
-    if (end == NULL || end == position) {
+    if (end == NULL) {
         return -1;
     }
 
@@ -235,6 +235,68 @@ static int is_valid_governor_name(const char *name) {
 /* Public configuration API                                                   */
 /* ------------------------------------------------------------------------- */
 
+static int parse_preferred_cores_list(const char *text,
+                                      unsigned int *out_ids,
+                                      size_t max_ids,
+                                      size_t *out_count) {
+    if (text == NULL) {
+        return -1;
+    }
+    size_t count = 0;
+    const char *p = text;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (!isdigit((unsigned char)*p)) {
+            return -1;
+        }
+        char *end = NULL;
+        unsigned long value = strtoul(p, &end, 10);
+        if (end == p || value > 255UL) {
+            return -1;
+        }
+        while (*end == ' ' || *end == '\t') {
+            ++end;
+        }
+        if (*end != '\0' && *end != ',') {
+            return -1;
+        }
+        if (out_ids != NULL && count < max_ids) {
+            out_ids[count] = (unsigned int)value;
+        }
+        ++count;
+        p = (*end == ',') ? (end + 1) : end;
+    }
+    if (out_count != NULL) {
+        *out_count = count;
+    }
+    return count > 0 ? 0 : -1;
+}
+
+int cpu_config_is_preferred_core(const CpuConfig *config, unsigned int physical_core_id) {
+    if (config == NULL || !config->core_cap_enabled) {
+        return 0;
+    }
+    unsigned int ids[64];
+    size_t count = 0;
+    if (parse_preferred_cores_list(config->core_cap_preferred_cores, ids, 64, &count) != 0) {
+        return 0;
+    }
+    if (count > 64) {
+        count = 64;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (ids[i] == physical_core_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Define valores conservadores usados quando ainda não existe arquivo de configuração válido. */
 void cpu_config_defaults(CpuConfig *config) {
     if (config == NULL) {
@@ -255,6 +317,13 @@ void cpu_config_defaults(CpuConfig *config) {
     config->per_core_high_threshold_pct = 45.0;
     config->game_affinity_enabled = 0;
     config->game_reserved_cores = 2;
+    config->core_cap_enabled = 0;
+    config->core_cap_preferred_cores[0] = '\0';
+    config->core_cap_turbo_khz = 3500000;
+    config->core_cap_other_khz = 3000000;
+    config->uncore_limit_enabled = 0;
+    config->uncore_min_mhz = 1200;
+    config->uncore_max_mhz = 2000;
 }
 
 /* Carrega apenas as chaves conhecidas; campos ausentes continuam com seus valores padrão. */
@@ -304,6 +373,28 @@ int cpu_config_load(const char *path,
     invalid |= parse_u64_field(json,
                                "game_reserved_cores",
                                &config->game_reserved_cores) < 0;
+    invalid |= parse_bool_field(json,
+                                "core_cap_enabled",
+                                &config->core_cap_enabled) < 0;
+    invalid |= parse_string_field(json,
+                                  "core_cap_preferred_cores",
+                                  config->core_cap_preferred_cores,
+                                  sizeof(config->core_cap_preferred_cores)) < 0;
+    invalid |= parse_u64_field(json,
+                               "core_cap_turbo_khz",
+                               &config->core_cap_turbo_khz) < 0;
+    invalid |= parse_u64_field(json,
+                               "core_cap_other_khz",
+                               &config->core_cap_other_khz) < 0;
+    invalid |= parse_bool_field(json,
+                                "uncore_limit_enabled",
+                                &config->uncore_limit_enabled) < 0;
+    invalid |= parse_u64_field(json,
+                               "uncore_min_mhz",
+                               &config->uncore_min_mhz) < 0;
+    invalid |= parse_u64_field(json,
+                               "uncore_max_mhz",
+                               &config->uncore_max_mhz) < 0;
 
     free(json);
 
@@ -375,7 +466,14 @@ int cpu_config_write(const char *path,
                           "  \"per_core_low_threshold_pct\": %s,\n"
                           "  \"per_core_high_threshold_pct\": %s,\n"
                           "  \"game_affinity_enabled\": %s,\n"
-                          "  \"game_reserved_cores\": %llu\n"
+                          "  \"game_reserved_cores\": %llu,\n"
+                          "  \"core_cap_enabled\": %s,\n"
+                          "  \"core_cap_preferred_cores\": \"%s\",\n"
+                          "  \"core_cap_turbo_khz\": %llu,\n"
+                          "  \"core_cap_other_khz\": %llu,\n"
+                          "  \"uncore_limit_enabled\": %s,\n"
+                          "  \"uncore_min_mhz\": %llu,\n"
+                          "  \"uncore_max_mhz\": %llu\n"
                           "}\n",
                           config->governor[0] != '\0' ? config->governor : CPU_GOVERNOR_THRESHOLDS,
                           low_threshold,
@@ -390,7 +488,14 @@ int cpu_config_write(const char *path,
                           per_core_low_threshold,
                           per_core_high_threshold,
                           config->game_affinity_enabled ? "true" : "false",
-                          (unsigned long long)config->game_reserved_cores);
+                          (unsigned long long)config->game_reserved_cores,
+                          config->core_cap_enabled ? "true" : "false",
+                          config->core_cap_preferred_cores,
+                          (unsigned long long)config->core_cap_turbo_khz,
+                          (unsigned long long)config->core_cap_other_khz,
+                          config->uncore_limit_enabled ? "true" : "false",
+                          (unsigned long long)config->uncore_min_mhz,
+                          (unsigned long long)config->uncore_max_mhz);
 
     if (written < 0 || fclose(file) != 0) {
         set_error(error, error_size, "Falha ao finalizar o arquivo de configuração.");
@@ -513,6 +618,41 @@ int cpu_config_validate(const CpuConfig *config,
             set_error(error,
                       error_size,
                       "A quantidade de núcleos reservados para o sistema deve ficar entre 1 e 16.");
+            return -1;
+        }
+    }
+
+    if (config->core_cap_enabled) {
+        if (parse_preferred_cores_list(config->core_cap_preferred_cores, NULL, 0, NULL) != 0) {
+            set_error(error,
+                      error_size,
+                      "Lista de núcleos preferenciais inválida (use ex.: 12,13).");
+            return -1;
+        }
+        if (config->core_cap_other_khz == 0 || config->core_cap_turbo_khz == 0 ||
+            config->core_cap_other_khz > config->core_cap_turbo_khz) {
+            set_error(error,
+                      error_size,
+                      "O teto dos demais núcleos deve ser menor ou igual ao dos preferenciais.");
+            return -1;
+        }
+        if (check_range &&
+            (config->core_cap_other_khz < min_khz || config->core_cap_other_khz > max_khz ||
+             config->core_cap_turbo_khz < min_khz || config->core_cap_turbo_khz > max_khz)) {
+            set_error(error,
+                      error_size,
+                      "Os tetos por núcleo estão fora da faixa detectada da CPU.");
+            return -1;
+        }
+    }
+
+    if (config->uncore_limit_enabled) {
+        if (config->uncore_min_mhz < CPU_UNCORE_MIN_MHZ ||
+            config->uncore_max_mhz > CPU_UNCORE_MAX_MHZ ||
+            config->uncore_min_mhz > config->uncore_max_mhz) {
+            set_error(error,
+                      error_size,
+                      "Faixa de Uncore inválida (use 800 a 6000 MHz, mínimo <= máximo).");
             return -1;
         }
     }

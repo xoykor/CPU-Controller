@@ -22,6 +22,7 @@ typedef struct {
 #define CPU_MAX_GROUP_CPUS 16U
 
 typedef struct {
+    unsigned int physical_core_id;
     unsigned int cpu_ids[CPU_MAX_GROUP_CPUS];
     size_t cpu_count;
     char policy_names[CPU_MAX_GROUP_CPUS][32];
@@ -69,6 +70,22 @@ int cpu_linux_set_group_frequency(const CpuCoreGroup *group,
                                   uint64_t low_frequency_khz,
                                   char *error,
                                   size_t error_size);
+
+/* Cap scaling_max_freq to MAX_KHZ while keeping scaling_min_freq at hardware minimum. */
+int cpu_linux_set_group_max_frequency(const CpuCoreGroup *group,
+                                      uint64_t max_khz,
+                                      char *error,
+                                      size_t error_size);
+
+/* Read/write Intel Uncore/Cache ratio limits (MSR 0x620) in MHz (steps of 100 MHz). */
+int cpu_linux_read_uncore_limits(uint64_t *min_mhz,
+                                 uint64_t *max_mhz,
+                                 char *error,
+                                 size_t error_size);
+int cpu_linux_set_uncore_limits(uint64_t min_mhz,
+                                uint64_t max_mhz,
+                                char *error,
+                                size_t error_size);
 
 /*
  * Detect the frequency interval that is valid for every cpufreq policy.

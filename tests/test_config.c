@@ -180,6 +180,40 @@ int main(void) {
     config.per_core_low_threshold_pct = NAN;
     assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
 
+    /* 9) Teto por núcleo preferencial e Uncore (MSR 0x620). */
+    cpu_config_defaults(&config);
+    assert(config.core_cap_enabled == 0);
+    assert(config.uncore_limit_enabled == 0);
+    config.core_cap_enabled = 1;
+    snprintf(config.core_cap_preferred_cores, sizeof(config.core_cap_preferred_cores), "12,13");
+    config.core_cap_turbo_khz = 3500000;
+    config.core_cap_other_khz = 3000000;
+    config.uncore_limit_enabled = 1;
+    config.uncore_min_mhz = 1200;
+    config.uncore_max_mhz = 2000;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) == 0);
+    assert(cpu_config_is_preferred_core(&config, 12) == 1);
+    assert(cpu_config_is_preferred_core(&config, 13) == 1);
+    assert(cpu_config_is_preferred_core(&config, 0) == 0);
+    assert(cpu_config_write(path, &config, error, sizeof(error)) == 0);
+    assert(cpu_config_load(path, &loaded, error, sizeof(error)) == 0);
+    assert(loaded.core_cap_enabled == 1);
+    assert(strcmp(loaded.core_cap_preferred_cores, "12,13") == 0);
+    assert(loaded.core_cap_turbo_khz == 3500000);
+    assert(loaded.core_cap_other_khz == 3000000);
+    assert(loaded.uncore_limit_enabled == 1);
+    assert(loaded.uncore_min_mhz == 1200);
+    assert(loaded.uncore_max_mhz == 2000);
+
+    config.core_cap_other_khz = 3600000;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+    config.core_cap_other_khz = 3000000;
+    snprintf(config.core_cap_preferred_cores, sizeof(config.core_cap_preferred_cores), "abc");
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+    snprintf(config.core_cap_preferred_cores, sizeof(config.core_cap_preferred_cores), "12,13");
+    config.uncore_min_mhz = 2400;
+    assert(cpu_config_validate(&config, 800000, 4000000, 1, error, sizeof(error)) != 0);
+
     unlink(path);
     puts("config tests: ok");
     return 0;

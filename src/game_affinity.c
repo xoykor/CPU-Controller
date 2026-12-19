@@ -187,7 +187,7 @@ int game_affinity_init(GameAffinityMonitor *monitor,
             unsigned int cpu_id = grp->cpu_ids[c];
             if (cpu_id < CPU_SETSIZE) {
                 CPU_SET((int)cpu_id, &monitor->full_mask);
-                if (g < monitor->game_core_count) {
+                if (g >= monitor->reserved_core_count) {
                     CPU_SET((int)cpu_id, &monitor->game_mask);
                 }
             }

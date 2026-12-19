@@ -12,12 +12,16 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CPUFREQ_PATH "/sys/devices/system/cpu/cpufreq"
 #define POWERCAP_PATH "/sys/class/powercap"
+#define MSR_PATH_CPU0 "/dev/cpu/0/msr"
+#define MSR_UNCORE_RATIO_LIMIT 0x620
 
 /* ------------------------------------------------------------------------- */
 /* Generic file helpers                                                       */
@@ -847,6 +851,19 @@ int cpu_linux_detect_core_topology(CpuCoreTopology *topology,
         }
 
         CpuCoreGroup *group = &groups[group_count];
+        group->physical_core_id = cpu_id;
+        {
+            char core_id_path[512];
+            uint64_t parsed_core_id = 0;
+            snprintf(core_id_path,
+                     sizeof(core_id_path),
+                     "/sys/devices/system/cpu/cpu%u/topology/core_id",
+                     cpu_id);
+            if (read_u64_file(core_id_path, &parsed_core_id) == 0 &&
+                parsed_core_id <= 65535ULL) {
+                group->physical_core_id = (unsigned int)parsed_core_id;
+            }
+        }
         group_add_cpu(group, cpu_id);
         assigned[cpu_id] = 1;
 
@@ -954,6 +971,120 @@ int cpu_linux_set_group_frequency(const CpuCoreGroup *group,
                      "Frequência aplicada em %zu de %zu políticas do núcleo.",
                      succeeded,
                      group->policy_count);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int cpu_linux_set_group_max_frequency(const CpuCoreGroup *group,
+                                      uint64_t max_khz,
+                                      char *error,
+                                      size_t error_size) {
+    if (group == NULL || group->policy_count == 0) {
+        set_error(error, error_size, "Grupo de núcleos inválido.");
+        return -1;
+    }
+
+    size_t succeeded = 0;
+    for (size_t i = 0; i < group->policy_count; ++i) {
+        char hw_min_path[512];
+        char min_path[512];
+        char max_path[512];
+        uint64_t hw_min = 0;
+        if (build_policy_file_path(hw_min_path, sizeof(hw_min_path), group->policy_names[i], "cpuinfo_min_freq") == 0 &&
+            build_policy_file_path(min_path, sizeof(min_path), group->policy_names[i], "scaling_min_freq") == 0 &&
+            build_policy_file_path(max_path, sizeof(max_path), group->policy_names[i], "scaling_max_freq") == 0 &&
+            read_u64_file(hw_min_path, &hw_min) == 0 &&
+            hw_min <= max_khz &&
+            write_u64_file(min_path, hw_min) == 0 &&
+            write_u64_file(max_path, max_khz) == 0) {
+            ++succeeded;
+        }
+    }
+
+    if (succeeded != group->policy_count) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Teto de frequência aplicado em %zu de %zu políticas do núcleo.",
+                     succeeded,
+                     group->policy_count);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+int cpu_linux_read_uncore_limits(uint64_t *min_mhz,
+                                 uint64_t *max_mhz,
+                                 char *error,
+                                 size_t error_size) {
+    if (min_mhz == NULL || max_mhz == NULL) {
+        set_error(error, error_size, "Parâmetros inválidos ao ler Uncore.");
+        return -1;
+    }
+    int fd = open(MSR_PATH_CPU0, O_RDONLY);
+    if (fd < 0) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Não foi possível abrir %s (%s).",
+                     MSR_PATH_CPU0,
+                     strerror(errno));
+        }
+        return -1;
+    }
+    uint64_t value = 0;
+    ssize_t n = pread(fd, &value, sizeof(value), (off_t)MSR_UNCORE_RATIO_LIMIT);
+    int saved_errno = errno;
+    close(fd);
+    if (n != (ssize_t)sizeof(value)) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Falha ao ler MSR 0x620 (%s).",
+                     n < 0 ? strerror(saved_errno) : "leitura incompleta");
+        }
+        return -1;
+    }
+    *min_mhz = ((value >> 8) & 0x7FU) * 100ULL;
+    *max_mhz = (value & 0x7FU) * 100ULL;
+    return 0;
+}
+
+int cpu_linux_set_uncore_limits(uint64_t min_mhz,
+                                uint64_t max_mhz,
+                                char *error,
+                                size_t error_size) {
+    uint64_t min_ratio = min_mhz / 100ULL;
+    uint64_t max_ratio = max_mhz / 100ULL;
+    if (min_ratio < 8ULL || max_ratio > 63ULL || min_ratio > max_ratio) {
+        set_error(error, error_size, "Faixa de Uncore inválida (use 800-6300 MHz, min <= max).");
+        return -1;
+    }
+
+    int fd = open(MSR_PATH_CPU0, O_RDWR);
+    if (fd < 0) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Não foi possível abrir %s para escrita (%s).",
+                     MSR_PATH_CPU0,
+                     strerror(errno));
+        }
+        return -1;
+    }
+    uint64_t value = (min_ratio << 8) | max_ratio;
+    ssize_t n = pwrite(fd, &value, sizeof(value), (off_t)MSR_UNCORE_RATIO_LIMIT);
+    int saved_errno = errno;
+    close(fd);
+    if (n != (ssize_t)sizeof(value)) {
+        if (error != NULL && error_size > 0) {
+            snprintf(error,
+                     error_size,
+                     "Falha ao gravar MSR 0x620 (%s).",
+                     n < 0 ? strerror(saved_errno) : "escrita incompleta");
         }
         return -1;
     }

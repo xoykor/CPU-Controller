@@ -142,6 +142,59 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "cpu-clock-switch: %s\n", error);
         }
+
+        if (config.core_cap_enabled) {
+            size_t pref_count = 0;
+            size_t other_count = 0;
+            for (size_t i = 0; i < topology.group_count; ++i) {
+                const CpuCoreGroup *grp = &topology.groups[i];
+                int is_pref = cpu_config_is_preferred_core(&config, grp->physical_core_id);
+                uint64_t cap = is_pref ? config.core_cap_turbo_khz : config.core_cap_other_khz;
+                if (cpu_linux_set_group_max_frequency(grp, cap, error, sizeof(error)) == 0) {
+                    if (is_pref) {
+                        ++pref_count;
+                    } else {
+                        ++other_count;
+                    }
+                } else {
+                    fprintf(stderr, "cpu-clock-switch: %s\n", error);
+                }
+            }
+            fprintf(stdout,
+                    "cpu-clock-switch: teto por núcleo aplicado (%zu núcleo(s) preferencial(is) [%s] @ %llu MHz; %zu outro(s) @ %llu MHz)\n",
+                    pref_count,
+                    config.core_cap_preferred_cores,
+                    (unsigned long long)(config.core_cap_turbo_khz / 1000ULL),
+                    other_count,
+                    (unsigned long long)(config.core_cap_other_khz / 1000ULL));
+        }
+    }
+
+    int uncore_modified = 0;
+    uint64_t orig_uncore_min_mhz = 0;
+    uint64_t orig_uncore_max_mhz = 0;
+    if (config.uncore_limit_enabled && cpu_linux_is_intel()) {
+        if (cpu_linux_read_uncore_limits(&orig_uncore_min_mhz,
+                                         &orig_uncore_max_mhz,
+                                         error,
+                                         sizeof(error)) == 0) {
+            if (cpu_linux_set_uncore_limits(config.uncore_min_mhz,
+                                            config.uncore_max_mhz,
+                                            error,
+                                            sizeof(error)) == 0) {
+                uncore_modified = 1;
+                fprintf(stdout,
+                        "cpu-clock-switch: limite Uncore aplicado (%llu-%llu MHz, original %llu-%llu MHz)\n",
+                        (unsigned long long)config.uncore_min_mhz,
+                        (unsigned long long)config.uncore_max_mhz,
+                        (unsigned long long)orig_uncore_min_mhz,
+                        (unsigned long long)orig_uncore_max_mhz);
+            } else {
+                fprintf(stderr, "cpu-clock-switch: %s\n", error);
+            }
+        } else {
+            fprintf(stderr, "cpu-clock-switch: %s\n", error);
+        }
     }
 
     GameAffinityMonitor game_monitor = {0};
@@ -206,24 +259,38 @@ int main(int argc, char **argv) {
             game_affinity_tick(&game_monitor, game_check_ms);
             game_check_ms = 0;
         }
-        if (config.power_limit_enabled && power_check_ms >= 5000U) {
+        if ((config.power_limit_enabled || uncore_modified) && power_check_ms >= 5000U) {
             power_check_ms = 0;
-            CpuPowerLimits limits;
-            if (cpu_linux_read_power_limits(&limits, error, sizeof(error)) == 0 &&
-                limits.available) {
-                uint64_t want_pl1 = config.power_limit_pl1_w * 1000000ULL;
-                uint64_t want_pl2 = config.power_limit_pl2_w * 1000000ULL;
-                uint64_t diff_pl1 = limits.pl1_uw > want_pl1 ? limits.pl1_uw - want_pl1
-                                                             : want_pl1 - limits.pl1_uw;
-                uint64_t diff_pl2 = limits.pl2_uw > want_pl2 ? limits.pl2_uw - want_pl2
-                                                             : want_pl2 - limits.pl2_uw;
-                if (diff_pl1 > 1000000ULL || (limits.has_pl2 && diff_pl2 > 1000000ULL)) {
-                    if (cpu_linux_set_power_limits(config.power_limit_pl1_w,
-                                                   config.power_limit_pl2_w,
-                                                   error,
-                                                   sizeof(error)) != 0) {
-                        fprintf(stderr, "cpu-clock-switch: %s\n", error);
+            if (config.power_limit_enabled) {
+                CpuPowerLimits limits;
+                if (cpu_linux_read_power_limits(&limits, error, sizeof(error)) == 0 &&
+                    limits.available) {
+                    uint64_t want_pl1 = config.power_limit_pl1_w * 1000000ULL;
+                    uint64_t want_pl2 = config.power_limit_pl2_w * 1000000ULL;
+                    uint64_t diff_pl1 = limits.pl1_uw > want_pl1 ? limits.pl1_uw - want_pl1
+                                                                 : want_pl1 - limits.pl1_uw;
+                    uint64_t diff_pl2 = limits.pl2_uw > want_pl2 ? limits.pl2_uw - want_pl2
+                                                                 : want_pl2 - limits.pl2_uw;
+                    if (diff_pl1 > 1000000ULL || (limits.has_pl2 && diff_pl2 > 1000000ULL)) {
+                        if (cpu_linux_set_power_limits(config.power_limit_pl1_w,
+                                                       config.power_limit_pl2_w,
+                                                       error,
+                                                       sizeof(error)) != 0) {
+                            fprintf(stderr, "cpu-clock-switch: %s\n", error);
+                        }
                     }
+                }
+            }
+            if (uncore_modified) {
+                uint64_t cur_umin = 0;
+                uint64_t cur_umax = 0;
+                if (cpu_linux_read_uncore_limits(&cur_umin, &cur_umax, error, sizeof(error)) == 0 &&
+                    (cur_umin != (config.uncore_min_mhz / 100ULL) * 100ULL ||
+                     cur_umax != (config.uncore_max_mhz / 100ULL) * 100ULL)) {
+                    (void)cpu_linux_set_uncore_limits(config.uncore_min_mhz,
+                                                      config.uncore_max_mhz,
+                                                      error,
+                                                      sizeof(error));
                 }
             }
         }
@@ -303,6 +370,13 @@ int main(int argc, char **argv) {
         }
 
         previous = current;
+    }
+
+    if (uncore_modified) {
+        (void)cpu_linux_set_uncore_limits(orig_uncore_min_mhz,
+                                          orig_uncore_max_mhz,
+                                          error,
+                                          sizeof(error));
     }
 
     free(core_states);

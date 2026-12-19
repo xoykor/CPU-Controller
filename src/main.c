@@ -73,6 +73,13 @@ typedef struct {
     GtkWidget *per_core_high_threshold_spin;
     GtkWidget *game_affinity_enable_check;
     GtkWidget *game_reserved_cores_spin;
+    GtkWidget *core_cap_enable_check;
+    GtkWidget *core_cap_preferred_entry;
+    GtkWidget *core_cap_turbo_spin;
+    GtkWidget *core_cap_other_spin;
+    GtkWidget *uncore_limit_enable_check;
+    GtkWidget *uncore_min_spin;
+    GtkWidget *uncore_max_spin;
     GtkWidget *frequency_controls;
     char available_governors[CPU_MAX_GOVERNORS][32];
     size_t available_governor_count;
@@ -304,6 +311,31 @@ static void on_game_affinity_toggled(GtkCheckButton *button, gpointer user_data)
     update_game_affinity_sensitivity(user_data);
 }
 
+static void update_core_cap_sensitivity(AppState *state) {
+    gboolean enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->core_cap_enable_check));
+    gtk_widget_set_sensitive(state->core_cap_preferred_entry, enabled);
+    gtk_widget_set_sensitive(state->core_cap_turbo_spin, enabled && state->have_frequency_range);
+    gtk_widget_set_sensitive(state->core_cap_other_spin, enabled && state->have_frequency_range);
+}
+
+static void on_core_cap_toggled(GtkCheckButton *button, gpointer user_data) {
+    (void)button;
+    update_core_cap_sensitivity(user_data);
+}
+
+static void update_uncore_limit_sensitivity(AppState *state) {
+    gboolean enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->uncore_limit_enable_check));
+    gtk_widget_set_sensitive(state->uncore_min_spin, enabled);
+    gtk_widget_set_sensitive(state->uncore_max_spin, enabled);
+}
+
+static void on_uncore_limit_toggled(GtkCheckButton *button, gpointer user_data) {
+    (void)button;
+    update_uncore_limit_sensitivity(user_data);
+}
+
 /* Copia a configuração em memória para os campos visíveis da página de frequência. */
 static void frequency_config_to_widgets(AppState *state) {
     if (state->governor_dropdown != NULL) {
@@ -339,10 +371,26 @@ static void frequency_config_to_widgets(AppState *state) {
                                            ? state->config.game_reserved_cores
                                            : 2));
     update_game_affinity_sensitivity(state);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(state->core_cap_enable_check),
+                                state->config.core_cap_enabled != 0);
+    gtk_editable_set_text(GTK_EDITABLE(state->core_cap_preferred_entry),
+                          state->config.core_cap_preferred_cores);
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(state->uncore_limit_enable_check),
+                                state->config.uncore_limit_enabled != 0);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->uncore_min_spin),
+                              (double)(state->config.uncore_min_mhz >= CPU_UNCORE_MIN_MHZ
+                                           ? state->config.uncore_min_mhz
+                                           : 1200));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->uncore_max_spin),
+                              (double)(state->config.uncore_max_mhz >= CPU_UNCORE_MIN_MHZ
+                                           ? state->config.uncore_max_mhz
+                                           : 2000));
+    update_uncore_limit_sensitivity(state);
 
     if (!state->have_frequency_range) {
         gtk_widget_set_sensitive(state->frequency_controls, FALSE);
         update_per_core_controls_sensitivity(state);
+        update_core_cap_sensitivity(state);
         gtk_label_set_text(GTK_LABEL(state->range_label), "Indisponível");
         gtk_label_set_text(GTK_LABEL(state->policy_label), "0");
         return;
@@ -356,8 +404,15 @@ static void frequency_config_to_widgets(AppState *state) {
                               (double)state->config.low_frequency_khz / 1000.0);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->high_frequency_spin),
                               (double)state->config.high_frequency_khz / 1000.0);
+    gtk_spin_button_set_range(GTK_SPIN_BUTTON(state->core_cap_turbo_spin), min_mhz, max_mhz);
+    gtk_spin_button_set_range(GTK_SPIN_BUTTON(state->core_cap_other_spin), min_mhz, max_mhz);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->core_cap_turbo_spin),
+                              (double)state->config.core_cap_turbo_khz / 1000.0);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->core_cap_other_spin),
+                              (double)state->config.core_cap_other_khz / 1000.0);
     gtk_widget_set_sensitive(state->frequency_controls, TRUE);
     update_per_core_controls_sensitivity(state);
+    update_core_cap_sensitivity(state);
 
     char *minimum = format_frequency(state->min_khz);
     char *maximum = format_frequency(state->max_khz);
@@ -412,6 +467,26 @@ static void frequency_widgets_to_config(AppState *state) {
         gtk_check_button_get_active(GTK_CHECK_BUTTON(state->game_affinity_enable_check)) ? 1 : 0;
     state->config.game_reserved_cores =
         (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->game_reserved_cores_spin)) + 0.5);
+    state->config.core_cap_enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->core_cap_enable_check)) ? 1 : 0;
+    snprintf(state->config.core_cap_preferred_cores,
+             sizeof(state->config.core_cap_preferred_cores),
+             "%s",
+             gtk_editable_get_text(GTK_EDITABLE(state->core_cap_preferred_entry)));
+    state->config.core_cap_turbo_khz =
+        (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->core_cap_turbo_spin)) *
+                       1000.0 +
+                   0.5);
+    state->config.core_cap_other_khz =
+        (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->core_cap_other_spin)) *
+                       1000.0 +
+                   0.5);
+    state->config.uncore_limit_enabled =
+        gtk_check_button_get_active(GTK_CHECK_BUTTON(state->uncore_limit_enable_check)) ? 1 : 0;
+    state->config.uncore_min_mhz =
+        (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->uncore_min_spin)) + 0.5);
+    state->config.uncore_max_mhz =
+        (uint64_t)(gtk_spin_button_get_value(GTK_SPIN_BUTTON(state->uncore_max_spin)) + 0.5);
 }
 
 /* Redetecta políticas cpufreq e atualiza faixa, quantidade de políticas e sensibilidade dos controles. */
@@ -1765,13 +1840,97 @@ static GtkWidget *build_frequency_page(AppState *state) {
         form_spin_row(game_grid,
                       0,
                       "Núcleos físicos reservados para o sistema",
-                      "Jogos ativos recebem os demais núcleos físicos com HT (respeita taskset manual).",
+                      "Reserva os primeiros núcleos físicos (ex.: cpu0–1); jogos recebem os demais (incluindo os últimos/melhores).",
                       "núcleos",
                       1.0,
                       16.0,
                       1.0,
                       0);
     gtk_box_append(GTK_BOX(content), game_grid);
+
+    gtk_box_append(GTK_BOX(content), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+
+    state->core_cap_enable_check =
+        gtk_check_button_new_with_label("Limitar clock por núcleo (núcleos preferenciais)");
+    g_signal_connect(state->core_cap_enable_check,
+                     "toggled",
+                     G_CALLBACK(on_core_cap_toggled),
+                     state);
+    gtk_box_append(GTK_BOX(content), state->core_cap_enable_check);
+
+    GtkWidget *core_cap_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(core_cap_grid), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(core_cap_grid), 14);
+    GtkWidget *pref_label = styled_label("Núcleos preferenciais (core_id)", "field-label", 0.0F);
+    state->core_cap_preferred_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(state->core_cap_preferred_entry), "12,13");
+    GtkWidget *pref_help = styled_label(
+        "IDs físicos separados por vírgula (ex.: 12,13). Aplicado com governor nativo (schedutil, ondemand, etc.).",
+        "field-help",
+        0.0F);
+    gtk_label_set_wrap(GTK_LABEL(pref_help), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(pref_help), 38);
+    gtk_grid_attach(GTK_GRID(core_cap_grid), pref_label, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(core_cap_grid), state->core_cap_preferred_entry, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(core_cap_grid), styled_label("ID", "unit-chip", 0.5F), 2, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(core_cap_grid), pref_help, 3, 0, 1, 1);
+
+    state->core_cap_turbo_spin =
+        form_spin_row(core_cap_grid,
+                      1,
+                      "Teto dos preferenciais",
+                      "Frequência máxima permitida nos núcleos preferenciais.",
+                      "MHz",
+                      100.0,
+                      10000.0,
+                      100.0,
+                      0);
+    state->core_cap_other_spin =
+        form_spin_row(core_cap_grid,
+                      2,
+                      "Teto dos demais núcleos",
+                      "Frequência máxima permitida nos demais núcleos físicos.",
+                      "MHz",
+                      100.0,
+                      10000.0,
+                      100.0,
+                      0);
+    gtk_box_append(GTK_BOX(content), core_cap_grid);
+
+    gtk_box_append(GTK_BOX(content), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+
+    state->uncore_limit_enable_check =
+        gtk_check_button_new_with_label("Limitar clock de Uncore/Cache (Intel MSR 0x620)");
+    g_signal_connect(state->uncore_limit_enable_check,
+                     "toggled",
+                     G_CALLBACK(on_uncore_limit_toggled),
+                     state);
+    gtk_box_append(GTK_BOX(content), state->uncore_limit_enable_check);
+
+    GtkWidget *uncore_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(uncore_grid), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(uncore_grid), 14);
+    state->uncore_min_spin =
+        form_spin_row(uncore_grid,
+                      0,
+                      "Uncore mínimo",
+                      "Multiplicador mínimo (passos de 100 MHz).",
+                      "MHz",
+                      800.0,
+                      6000.0,
+                      100.0,
+                      0);
+    state->uncore_max_spin =
+        form_spin_row(uncore_grid,
+                      1,
+                      "Uncore máximo",
+                      "Teto de L3/Ring/Uncore (ex.: 1800–2000 MHz no sweet spot).",
+                      "MHz",
+                      800.0,
+                      6000.0,
+                      100.0,
+                      0);
+    gtk_box_append(GTK_BOX(content), uncore_grid);
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9);
     gtk_widget_add_css_class(actions, "action-row");
